@@ -54,6 +54,35 @@ export const STRATEGY_PRESETS: Record<Exclude<RoutingStrategy, "manual" | "custo
   most_reliable: { reliability: 80, speed: 10, intelligence: 10 },
 };
 
+/**
+ * Aliases for `auto:*` steered routing (FreeLLMAPI compatible).
+ * Profile names are checked after these aliases, matching documented precedence.
+ */
+export const AUTO_STRATEGY_ALIASES: Record<string, RoutingStrategy> = {
+  smart: "smartest",
+  smartest: "smartest",
+  intelligence: "smartest",
+  fast: "fastest",
+  fastest: "fastest",
+  speed: "fastest",
+  reliable: "most_reliable",
+  most_reliable: "most_reliable",
+  "most-reliable": "most_reliable",
+  balanced: "balanced",
+  default: "balanced",
+  cheap: "balanced",
+  cheapest: "balanced",
+  budget: "balanced",
+  custom: "custom",
+  decision: "decision",
+  manual: "manual",
+  priority: "manual",
+};
+
+export function resolveAutoStrategy(suffix: string): RoutingStrategy | null {
+  return AUTO_STRATEGY_ALIASES[suffix.trim().toLowerCase()] ?? null;
+}
+
 export function isRoutingStrategy(value: unknown): value is RoutingStrategy {
   return typeof value === "string" && (ROUTING_STRATEGIES as readonly string[]).includes(value);
 }

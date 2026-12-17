@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { providerKeys } from "@/db/schema";
 import { getSessionUser, unauthorized } from "@/lib/auth";
 import { effectiveStatus, repairProviderKeys } from "@/lib/gateway";
-import { encrypt, keyHint } from "@/lib/vault";
+import { encrypt, decrypt, keyHint } from "@/lib/vault";
 import { PROVIDERS, providerById } from "@/lib/catalog";
 import { fetchProviderModels, normalizeModelId, validateProviderKey } from "@/lib/provider-api";
 
@@ -68,7 +68,7 @@ export async function GET() {
 }
 
 interface KeyBody {
-  action?: "create" | "verify" | "patch" | "delete" | "bulk";
+  action?: "create" | "verify" | "patch" | "delete" | "bulk" | "export" | "import";
   id?: string;
   providerId?: string;
   label?: string;
@@ -79,6 +79,15 @@ interface KeyBody {
   isActive?: boolean;
   resetCooldown?: boolean;
   ids?: string[];
+  keys?: Array<{
+    providerId?: string;
+    label?: string;
+    apiKey?: string;
+    customBaseUrl?: string;
+    models?: string[] | null;
+    priority?: number;
+    isActive?: boolean;
+  }>;
 }
 
 export async function POST(req: Request) {
@@ -122,6 +131,70 @@ export async function POST(req: Request) {
       message: `${res.message} · ${provider.name} key accepted`,
       models: res.models.slice(0, 500).map((id) => ({ id })),
     });
+  }
+
+  if (body.action === "export") {
+    const rows = await repairProviderKeys(user.id);
+    return Response.json({
+      version: "2.0.0",
+      exportedAt: new Date().toISOString(),
+      keys: rows.map((k) => ({
+        providerId: k.providerId,
+        label: k.label,
+        apiKey: decrypt(k.encryptedApiKey),
+        customBaseUrl: k.customBaseUrl,
+        models: k.enabledModels,
+        priority: k.priority,
+        isActive: k.isActive,
+      })),
+    });
+  }
+
+  if (body.action === "import") {
+    if (!Array.isArray(body.keys) || !body.keys.length) {
+      return Response.json({ error: "keys[] is required for import." }, { status: 400 });
+    }
+    const existing = await repairProviderKeys(user.id);
+    const taken = new Set(existing.map((k) => `${k.providerId}\u0000${k.label}`));
+    const imported: string[] = [];
+    const skipped: string[] = [];
+    for (const entry of body.keys.slice(0, 500)) {
+      const provider = providerById(entry?.providerId ?? "");
+      if (!provider) {
+        skipped.push(`${String(entry?.providerId ?? "?")}: unknown provider`);
+        continue;
+      }
+      const apiKey = (entry.apiKey ?? "").trim();
+      if (!apiKey && !provider.keyless && provider.id !== "custom") {
+        skipped.push(`${provider.name}: missing key`);
+        continue;
+      }
+      const base = String(entry.label ?? provider.name).trim() || provider.name;
+      let label = base;
+      let n = 2;
+      while (taken.has(`${provider.id}\u0000${label}`)) label = `${base} ${n++}`;
+      taken.add(`${provider.id}\u0000${label}`);
+
+      const models = Array.isArray(entry.models)
+        ? entry.models.map((m) => normalizeModelId(m)).filter((m): m is string => Boolean(m))
+        : null;
+      await db.insert(providerKeys).values({
+        id: randomUUID(),
+        userId: user.id,
+        providerId: provider.id,
+        label,
+        encryptedApiKey: encrypt(apiKey),
+        keyHint: apiKey ? keyHint(apiKey) : provider.keyless ? "keyless" : "no key",
+        customBaseUrl: entry.customBaseUrl?.trim() || null,
+        enabledModels: models?.length ? models : null,
+        priority: Number.isFinite(Number(entry.priority)) ? Number(entry.priority) : 1,
+        status: "healthy",
+        isActive: entry.isActive !== false,
+        dailyRequestLimit: 1000,
+      });
+      imported.push(`${provider.id}/${label}`);
+    }
+    return Response.json({ ok: true, imported: imported.length, skipped });
   }
 
   if (body.action === "delete" && body.id) {

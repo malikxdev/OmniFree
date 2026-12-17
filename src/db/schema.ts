@@ -118,6 +118,12 @@ export const providerKeys = pgTable(
     avgLatencyMs: integer("avg_latency_ms").notNull().default(0),
     lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
     dailyRequestLimit: integer("daily_request_limit").notNull().default(1000),
+    rpmLimit: integer("rpm_limit").notNull().default(0),
+    rpdLimit: integer("rpd_limit").notNull().default(0),
+    tpmLimit: bigint("tpm_limit", { mode: "number" }).notNull().default(0),
+    tpdLimit: bigint("tpd_limit", { mode: "number" }).notNull().default(0),
+    failureCount: integer("failure_count").notNull().default(0),
+    lastFailureAt: timestamp("last_failure_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -140,6 +146,9 @@ export const gatewayKeys = pgTable(
     encryptedSecret: text("encrypted_secret"),
     allowedModels: text("allowed_models").array(),
     rpmLimit: integer("rpm_limit").notNull().default(60),
+    rpdLimit: integer("rpd_limit").notNull().default(0),
+    tpmLimit: bigint("tpm_limit", { mode: "number" }).notNull().default(0),
+    tpdLimit: bigint("tpd_limit", { mode: "number" }).notNull().default(0),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -261,6 +270,93 @@ export const modelMetrics = pgTable(
   (t) => [primaryKey({ columns: [t.userId, t.provider, t.id] })],
 );
 
+/** Per-user key/value app settings (compression, fusion, provider caps, handoff). */
+export const appSettings = pgTable(
+  "app_settings",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    value: jsonb("value").$type<unknown>().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.key] })],
+);
+
+/** Rolling per-minute / per-day request + token counters for quota enforcement. */
+export const usageCounters = pgTable(
+  "usage_counters",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    scope: text("scope").notNull(),
+    entityId: text("entity_id").notNull(),
+    windowKind: text("window_kind").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+    requests: integer("requests").notNull().default(0),
+    tokens: bigint("tokens", { mode: "number" }).notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.scope, t.entityId, t.windowKind, t.windowStart] })],
+);
+
+/** Named fallback profiles addressed with `auto:<name>`. */
+export const fallbackProfiles = pgTable(
+  "fallback_profiles",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    chain: jsonb("chain")
+      .$type<Array<{ provider_id: string; model_id: string; timeout_ms?: number }>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    strategy: text("strategy").notNull().default("priority"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.name] })],
+);
+
+/** Sticky routing + lightweight context handoff state (30 min TTL). */
+export const stickySessions = pgTable(
+  "sticky_sessions",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    sessionKey: text("session_key").notNull(),
+    providerId: text("provider_id"),
+    modelId: text("model_id"),
+    context: jsonb("context")
+      .$type<Array<{ role: string; content: string }>>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.sessionKey] })],
+);
+
+/** Sealed Idempotency-Key responses (24 h). */
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    fingerprint: text("fingerprint").notNull(),
+    status: integer("status").notNull().default(200),
+    headers: jsonb("headers").$type<Record<string, string>>().notNull().default(sql`'{}'::jsonb`),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.key] })],
+);
+
 export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type ProviderKey = typeof providerKeys.$inferSelect;
@@ -269,3 +365,7 @@ export type RoutingRule = typeof routingRules.$inferSelect;
 export type RequestLog = typeof requestLogs.$inferSelect;
 export type RoutingSettingsRow = typeof routingSettings.$inferSelect;
 export type ModelMetricRow = typeof modelMetrics.$inferSelect;
+export type AppSettingRow = typeof appSettings.$inferSelect;
+export type UsageCounterRow = typeof usageCounters.$inferSelect;
+export type FallbackProfileRow = typeof fallbackProfiles.$inferSelect;
+export type StickySessionRow = typeof stickySessions.$inferSelect;

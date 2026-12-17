@@ -41,9 +41,18 @@ function providerHeaders(
 }
 
 function retryAfterMs(res: Response): number | undefined {
-  const raw = res.headers.get("retry-after") ?? res.headers.get("x-ratelimit-reset-requests");
+  const raw =
+    res.headers.get("retry-after") ??
+    res.headers.get("retry-after-ms") ??
+    res.headers.get("x-ratelimit-reset-after") ??
+    res.headers.get("x-ratelimit-reset-requests") ??
+    res.headers.get("x-ratelimit-reset-tokens");
   if (!raw) return undefined;
   const trimmed = raw.trim();
+  const bareMs = Number(trimmed);
+  if (res.headers.get("retry-after-ms") || /ms$/i.test(trimmed)) {
+    if (Number.isFinite(bareMs) && bareMs > 0) return Math.min(bareMs, 10 * 60_000);
+  }
   const seconds = Number(trimmed.replace(/s$/i, ""));
   if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 10 * 60_000);
   const at = Date.parse(trimmed);
@@ -882,3 +891,71 @@ export async function callProviderChatStream(input: UpstreamCallInput): Promise<
 }
 
 export { extractText, errorMessage, retryAfterMs };
+
+/* ------------------------ generic provider endpoint ----------------------- */
+
+export interface ProviderEndpointInput {
+  provider: ProviderDef;
+  apiKey: string;
+  customBaseUrl?: string | null;
+  path: string;
+  method?: string;
+  json?: unknown;
+  rawBody?: BodyInit;
+  formData?: FormData;
+  contentType?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+export type ProviderEndpointResult =
+  | { ok: true; status: number; response: Response; latencyMs: number }
+  | UpstreamFailure;
+
+/** Direct pass-through to any OpenAI-compatible upstream path (embeddings/media). */
+export async function callProviderEndpoint(input: ProviderEndpointInput): Promise<ProviderEndpointResult> {
+  const base = resolveBaseUrl(input.provider, input.customBaseUrl);
+  if (!base) {
+    return {
+      ok: false,
+      status: 400,
+      kind: "config",
+      message:
+        input.provider.id === "custom"
+          ? "Custom provider needs a base URL."
+          : "Cloudflare key needs an Account ID / custom base URL.",
+    };
+  }
+  const started = Date.now();
+  const url = `${base.replace(/\/+$/, "")}/${input.path.replace(/^\/+/, "")}`;
+  try {
+    const headers: Record<string, string> = {
+      Accept: "*/*",
+      ...providerHeaders(input.provider, input.apiKey, {
+        json: input.json !== undefined,
+        accept: "*/*",
+      }),
+      ...(input.headers ?? {}),
+    };
+    if (input.contentType) headers["Content-Type"] = input.contentType;
+    const hasForm = input.formData !== undefined;
+    const hasBody = hasForm || input.json !== undefined || input.rawBody !== undefined;
+    const res = await fetch(url, {
+      method: input.method ?? (hasBody ? "POST" : "GET"),
+      headers,
+      body: hasForm ? input.formData : input.json !== undefined ? JSON.stringify(input.json) : input.rawBody,
+      signal: AbortSignal.timeout(input.timeoutMs ?? input.provider.timeoutMs ?? 45_000),
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      const json = parseJsonObject(text);
+      const detail = errorMessage(json) ?? text.slice(0, 300) ?? `HTTP ${res.status}`;
+      return failStatus(res.status, detail || `HTTP ${res.status}`, retryAfterMs(res));
+    }
+    return { ok: true, status: res.status, response: res, latencyMs: Date.now() - started };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Provider request failed.";
+    return { ok: false, status: 0, kind: "network", message: `Upstream unreachable: ${msg}` };
+  }
+}

@@ -1,7 +1,7 @@
 {
   "name": "omnifree-gateway",
   "private": true,
-  "version": "1.0.2",
+  "version": "2.0.0",
   "scripts": {
     "dev": "next dev --webpack",
     "build": "next build",

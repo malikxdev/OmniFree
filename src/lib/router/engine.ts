@@ -35,10 +35,46 @@ export const VIRTUAL_MODELS = [
     owned_by: "omnifree",
     description: "Automatic routing preferring reasoning-capable models",
   },
+  {
+    id: "auto:balanced",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing with the balanced blend (reliability first)",
+  },
+  {
+    id: "auto:smart",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing favoring the highest-intelligence models",
+  },
+  {
+    id: "auto:reliable",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing favoring the highest recent success rate",
+  },
+  {
+    id: "auto:cheap",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing favoring free/budget-friendly models",
+  },
+  {
+    id: "fusion",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Fusion panel synthesis: parallel drafts from diverse models, then a judge answer",
+  },
 ] as const;
 
 export type VirtualModel = (typeof VIRTUAL_MODELS)[number]["id"];
-const VIRTUAL_SET = new Set<string>(VIRTUAL_MODELS.map((m) => m.id));
+export const VIRTUAL_MODEL_IDS: string[] = VIRTUAL_MODELS.map((m) => m.id);
+const VIRTUAL_SET = new Set<string>(VIRTUAL_MODEL_IDS);
 
 export function isVirtualModel(id: string): id is VirtualModel {
   return VIRTUAL_SET.has(id);

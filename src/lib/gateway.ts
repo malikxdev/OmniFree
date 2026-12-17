@@ -3,6 +3,7 @@ import { and, eq, gt } from "drizzle-orm";
 import { db } from "@/db";
 import {
   gatewayKeys,
+  idempotencyKeys,
   providerKeys,
   requestLogs,
   responseCache,
@@ -23,7 +24,10 @@ import {
 import {
   defaultIntelligenceScore,
   rankModels,
+  resolveAutoStrategy,
+  weightsForStrategy,
   type RoutingSettings,
+  type RoutingStrategy,
 } from "./routing/engine";
 import {
   ensureMetricsForCandidates,
@@ -32,11 +36,41 @@ import {
 } from "./routing/service";
 import {
   VIRTUAL_MODELS,
+  VIRTUAL_MODEL_IDS,
   classifyModel as classifyModelTrait,
   isVirtualModel,
   nextCooldownMs,
   resetKeyFailures,
 } from "./router/engine";
+import {
+  cleanLimitSpec,
+  consumeRequest,
+  estimateTokensFromBody,
+  getAppSettings,
+  limitSpecFromGatewayKey,
+  limitSpecFromProviderKey,
+  nextPersistedCooldownMs,
+  recordTokens,
+  retryAfterHeader,
+} from "./rate-limit";
+import {
+  compressRequestBody,
+  formatCompressionHeader,
+  resolveCompressionMode,
+  type CompressionMode,
+} from "./compression";
+import { getProfile } from "./fallback-profiles";
+import { runFusion, type FusionOutcome } from "./fusion";
+import {
+  buildHandoffInstruction,
+  getStickyContext,
+  injectHandoffMessage,
+  normalizeSessionKey,
+  recordIncomingContext,
+  recordSessionSuccess,
+  reorderForSticky,
+  type StickyContext,
+} from "./session-context";
 
 /* ------------------------------------------------------------------ *
  * OmniFree Gateway request pipeline
@@ -62,6 +96,8 @@ export interface HopTrace {
   keyLabel: string;
   outcome: string;
   ms: number;
+  startedMs?: number;
+  message?: string;
 }
 
 export interface GatewayResult {
@@ -79,6 +115,9 @@ export interface AuthOk {
   userId: string;
   name: string;
   rpmLimit: number;
+  rpdLimit: number;
+  tpmLimit: number;
+  tpdLimit: number;
   allowedModels: string[] | null;
   lastUsedAt: Date | null;
 }
@@ -87,7 +126,7 @@ export async function authenticate(req: Request): Promise<{ ok: AuthOk } | { sta
   const url = new URL(req.url);
   const auth = req.headers.get("authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const raw = bearer || req.headers.get("x-api-key") || url.searchParams.get("api_key") || "";
+  const raw = bearer || req.headers.get("x-api-key") || req.headers.get("x-goog-api-key") || url.searchParams.get("api_key") || url.searchParams.get("key") || "";
 
   if (!raw) {
     return { status: 401, message: "Missing gateway key. Pass Authorization: Bearer sk-omni-..." };
@@ -112,6 +151,9 @@ export async function authenticate(req: Request): Promise<{ ok: AuthOk } | { sta
       userId: row.userId,
       name: row.name,
       rpmLimit: row.rpmLimit,
+      rpdLimit: row.rpdLimit,
+      tpmLimit: row.tpmLimit,
+      tpdLimit: row.tpdLimit,
       allowedModels: row.allowedModels,
       lastUsedAt: row.lastUsedAt,
     },
@@ -433,6 +475,10 @@ async function collectStrategyCandidates(
     });
     if (free.length) list = free;
   }
+  if (mode === "auto:reasoning") {
+    const reasoning = list.filter((c) => classifyModelTrait(c.modelId, c.detail).reasoning);
+    if (reasoning.length) list = reasoning;
+  }
   return list;
 }
 
@@ -478,28 +524,85 @@ async function buildStrategyRoute(
   settings: RoutingSettings,
   body: Record<string, unknown>,
   mode?: string,
+  override?: RoutingStrategy | null,
+  label?: string,
 ) {
   const pool = await repairProviderKeys(userId);
   const candidates = await collectStrategyCandidates(userId, pool, mode);
   if (!candidates.length) return null;
-  const ranked = await rankStrategyCandidates(userId, candidates, settings, body);
+  const effectiveSettings: RoutingSettings = override
+    ? { ...settings, active_strategy: override, weights: weightsForStrategy(override, settings.weights) }
+    : settings;
+  const ranked = await rankStrategyCandidates(userId, candidates, effectiveSettings, body);
   if (!ranked.length) return null;
 
   return {
     requested,
     modelId: requested,
     restrictProvider: null as string | null,
-    virtual: isVirtualModel(requested),
+    virtual: true,
     strategy: "priority" as Strategy,
     enableCache: false,
     cacheTtl: 3600,
     cooldownSeconds: 60,
+    strategyOverride: override ?? null,
+    routeLabel: label ?? (mode ? mode : `strategy:${effectiveSettings.active_strategy}`),
     chain: ranked.map(({ ranked: r, candidate }) => ({
       provider_id: r.provider,
       model_id: r.id,
       timeout_ms: providerById(r.provider)?.timeoutMs ?? 45_000,
       key_ids: candidate.keyIds,
     })) as ChainHop[],
+  };
+}
+
+async function buildProfileRoute(
+  requested: string,
+  profile: { name: string; chain: Array<{ provider_id: string; model_id: string; timeout_ms?: number }> },
+  userId: string,
+  sticky: StickyContext | null,
+) {
+  const pool = await repairProviderKeys(userId);
+  const active = pool.filter((k) => k.isActive);
+  const chain: ChainHop[] = [];
+  for (const hop of profile.chain) {
+    const providerIds =
+      hop.provider_id === "*"
+        ? [...new Set(active.map((k) => k.providerId))]
+        : [hop.provider_id];
+    const providerMatches: ChainHop[] = [];
+    for (const providerId of providerIds) {
+      if (!providerById(providerId)) continue;
+      const keys = active.filter((k) => k.providerId === providerId);
+      if (!keys.length) continue;
+      const support = await Promise.all(
+        keys.map(async (k) => ({ k, supports: await keySupportsModel(userId, k, hop.model_id) })),
+      );
+      const keyIds = support.filter((r) => r.supports).map((r) => r.k.id);
+      if (!keyIds.length) continue;
+      providerMatches.push({
+        provider_id: providerId,
+        model_id: hop.model_id,
+        timeout_ms: hop.timeout_ms ?? providerById(providerId)?.timeoutMs ?? 45_000,
+        key_ids: keyIds,
+      });
+    }
+    chain.push(...providerMatches);
+  }
+  if (!chain.length) return null;
+  return {
+    requested,
+    modelId: requested,
+    restrictProvider: null as string | null,
+    virtual: true,
+    strategy: "priority" as Strategy,
+    enableCache: false,
+    cacheTtl: 3600,
+    cooldownSeconds: 60,
+    strategyOverride: null as RoutingStrategy | null,
+    routeLabel: `profile:${profile.name}`,
+    profile: profile.name,
+    chain: reorderForSticky(chain, sticky),
   };
 }
 
@@ -510,33 +613,64 @@ async function buildStrategyRoute(
  *  - bare model id -> every provider that offers that same model (selected/fetched)
  *  - provider/model slug -> that provider only (still fails over across its keys)
  */
-export async function resolveRoute(modelInput: string | null, userId: string, body: Record<string, unknown> = {}) {
+export async function resolveRoute(
+  modelInput: string | null,
+  userId: string,
+  body: Record<string, unknown> = {},
+  opts: { sessionKey?: string | null } = {},
+) {
   const rawInput = (modelInput ?? "").trim();
   const normalizedRaw = rawInput ? normalizeModelId(rawInput) : null;
   if (rawInput && !normalizedRaw) return null;
   const raw = normalizedRaw ?? "";
+  const lower = raw.toLowerCase();
   const settings = await getRoutingSettings(userId);
+  const sessionKey = normalizeSessionKey(opts.sessionKey);
+  const sticky = sessionKey ? await getStickyContext(userId, sessionKey) : null;
+  const withSticky = <T extends { chain: ChainHop[] }>(route: T | null): T | null =>
+    route ? { ...route, chain: reorderForSticky(route.chain, sticky) } : route;
 
   if (!raw || raw === "default") {
     const def = await ensureDefaultModel(userId);
     if (!def) return null;
-    return buildStrategyRoute(raw || "default", userId, settings, body, "default");
+    return withSticky(await buildStrategyRoute(raw || "default", userId, settings, body, "default"));
   }
+
+  // `auto`, `auto:<strategy>`, `auto:<profile>` and legacy `auto/free`.
+  if (lower === "auto" || lower.startsWith("auto:") || lower.startsWith("auto/")) {
+    if (lower.startsWith("auto/")) {
+      const suffix = lower.slice("auto/".length);
+      const mapped = ["free", "fast", "reasoning"].includes(suffix) ? `auto:${suffix}` : "auto";
+      if (mapped === "auto") return withSticky(await buildStrategyRoute(raw, userId, settings, body, "auto", null, raw));
+      return withSticky(await buildStrategyRoute(raw, userId, settings, body, mapped, null, raw));
+    }
+    const suffix = lower.startsWith("auto:") ? lower.slice("auto:".length) : "";
+    if (!suffix) {
+      return withSticky(await buildStrategyRoute(raw, userId, settings, body, "auto", null, raw));
+    }
+    if (suffix === "free" || suffix === "reasoning") {
+      return withSticky(await buildStrategyRoute(raw, userId, settings, body, `auto:${suffix}`, null, raw));
+    }
+    const aliasStrategy = resolveAutoStrategy(suffix);
+    if (aliasStrategy) {
+      return withSticky(await buildStrategyRoute(raw, userId, settings, body, undefined, aliasStrategy, raw));
+    }
+    const profile = await getProfile(userId, suffix);
+    if (profile) return buildProfileRoute(raw, profile, userId, sticky);
+    return null;
+  }
+
   if (isVirtualModel(raw)) {
-    return buildStrategyRoute(raw, userId, settings, body, raw);
-  }
-  if (raw.startsWith("auto/")) {
-    // Legacy alias syntax (auto/free) maps onto the documented virtual routes.
-    const suffix = raw.slice("auto/".length);
-    const mapped = ["free", "fast", "reasoning"].includes(suffix) ? `auto:${suffix}` : "auto";
-    return buildStrategyRoute(mapped, userId, settings, body, mapped);
+    if (lower === "fusion") return null;
+    return withSticky(await buildStrategyRoute(raw, userId, settings, body, raw));
   }
 
   let modelId = raw;
   let restrictProvider: string | null = null;
   const slash = raw.indexOf("/");
   if (slash > 0) {
-    const pid = raw.slice(0, slash);
+    const rawPid = raw.slice(0, slash);
+    const pid = rawPid.toLowerCase();
     const rest = raw.slice(slash + 1);
     if (rest && providerById(pid)) {
       restrictProvider = pid;
@@ -544,7 +678,7 @@ export async function resolveRoute(modelInput: string | null, userId: string, bo
     }
   }
   if (!normalizeModelId(modelId) || normalizeModelId(modelId) !== modelId) return null;
-  return buildSpecificRoute(raw, modelId, restrictProvider, userId, settings, body);
+  return withSticky(await buildSpecificRoute(raw, modelId, restrictProvider, userId, settings, body));
 }
 
 async function buildSpecificRoute(
@@ -606,6 +740,7 @@ async function buildSpecificRoute(
     enableCache: false,
     cacheTtl: 3600,
     cooldownSeconds: 60,
+    routeLabel: `model:${restrictProvider ? `${restrictProvider}/` : ""}${modelId}`,
     chain: ordered.map((g) => ({
       provider_id: g.provider_id,
       model_id: modelId,
@@ -1249,7 +1384,20 @@ interface FailureInfo {
   retryAfterMs?: number;
 }
 
-export async function handleGateway(req: Request, { protocol }: GatewayOptions): Promise<Response> {
+function sessionKeyFromRequest(req: Request): string | null {
+  return normalizeSessionKey(
+    req.headers.get("x-session-id") ??
+      req.headers.get("x-claude-code-session-id") ??
+      req.headers.get("x-ollama-session-id") ??
+      req.headers.get("x-goog-request-id"),
+  );
+}
+
+export async function handleGateway(
+  req: Request,
+  { protocol }: GatewayOptions,
+  overrides?: { body?: Record<string, unknown> },
+): Promise<Response> {
   const started = Date.now();
   const auth = await authenticate(req);
   if ("status" in auth) {
@@ -1258,17 +1406,203 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   const session = auth.ok;
 
   let body: Record<string, unknown>;
-  try {
-    body = (await req.json()) as Record<string, unknown>;
-  } catch {
-    return errorResponse(protocol, 400, "invalid_request_error", "Request body must be valid JSON.");
+  let rawBody = "";
+  if (overrides?.body) {
+    body = overrides.body;
+    rawBody = JSON.stringify(body);
+  } else {
+    try {
+      rawBody = await req.text();
+      const parsed = JSON.parse(rawBody);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return errorResponse(protocol, 400, "invalid_request_error", "Request body must be valid JSON.");
+    }
   }
 
-  const requestedModel = String(body.model ?? "").trim() || "default";
+  const settings = await getAppSettings(session.userId);
+  const sessionKey = sessionKeyFromRequest(req);
+  const stickyBefore = sessionKey ? await getStickyContext(session.userId, sessionKey) : null;
 
-  const route = await resolveRoute(requestedModel, session.userId, body);
+  /* ---- idempotency lookup (non-streaming only) ---- */
+  const idemKey = req.headers.get("idempotency-key")?.trim().slice(0, 200) || "";
+  const idemFingerprint = sha256(`${req.method}|${new URL(req.url).pathname}|${rawBody}`);
+  if (idemKey) {
+    try {
+      const existing = await db
+        .select()
+        .from(idempotencyKeys)
+        .where(and(eq(idempotencyKeys.userId, session.userId), eq(idempotencyKeys.key, idemKey)))
+        .limit(1);
+      const row = existing[0];
+      if (row && row.expiresAt.getTime() > Date.now()) {
+        if (row.fingerprint !== idemFingerprint) {
+          return errorResponse(
+            protocol,
+            409,
+            "invalid_request_error",
+            "Idempotency-Key was already used with a different request payload.",
+          );
+        }
+        return Response.json(row.payload, {
+          status: row.status || 200,
+          headers: { ...(row.headers ?? {}), "Idempotency-Replayed": "true" },
+        });
+      }
+    } catch {
+      /* fail-open */
+    }
+  }
+
+  const finalizeJson = async (
+    status: number,
+    payload: Record<string, unknown>,
+    headers: Record<string, string>,
+  ): Promise<Response> => {
+    if (idemKey && status >= 200 && status < 300 && body.stream !== true) {
+      await db
+        .insert(idempotencyKeys)
+        .values({
+          userId: session.userId,
+          key: idemKey,
+          fingerprint: idemFingerprint,
+          status,
+          headers,
+          payload,
+          expiresAt: new Date(Date.now() + 24 * 3600_000),
+        })
+        .onConflictDoNothing()
+        .catch(() => {});
+    }
+    return Response.json(payload, { status, headers });
+  };
+
+  /* ---- gateway key rate limit ---- */
+  const estimatedTokens = estimateTokensFromBody(body);
+  const gatewayLimit = await consumeRequest(
+    session.userId,
+    "gateway_key",
+    session.keyId,
+    limitSpecFromGatewayKey(session),
+    estimatedTokens,
+  );
+  if (!gatewayLimit.ok) {
+    const headers = retryAfterHeader(gatewayLimit.retryAfterSec ?? 60);
+    return errorResponse(
+      protocol,
+      429,
+      "rate_limit_error",
+      `Gateway key ${gatewayLimit.reason?.toUpperCase()} limit exceeded (${gatewayLimit.limit ?? "?"}). Retry after ${gatewayLimit.retryAfterSec ?? 60}s.`,
+      headers,
+    );
+  }
+
+  /* ---- prompt compression (applied to the upstream messages below) ---- */
+  const compressionHeader = req.headers.get("x-freellm-compress");
+  const compressionMode = resolveCompressionMode(settings.compression_mode as CompressionMode, compressionHeader);
+  let compressionSaved = 0;
+  const compressionHeaders = (): Record<string, string> =>
+    compressionMode !== "off" || compressionHeader
+      ? { "X-FreeLLM-Compress": formatCompressionHeader(compressionMode, compressionSaved) }
+      : {};
+
+  const requestedModel = String(body.model ?? "").trim() || "default";
+  const lowerModel = requestedModel.toLowerCase();
+
+  if (sessionKey) {
+    const incoming = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
+    if (incoming.length) await recordIncomingContext(session.userId, sessionKey, incoming);
+  }
+
+  /* ---- fusion virtual model ---- */
+  if (lowerModel === "fusion" || lowerModel.startsWith("fusion:")) {
+    const outcome = await runFusionInGateway({
+      userId: session.userId,
+      requestedModel,
+      body,
+      messages: Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [],
+      saved: settings.fusion_config,
+      estimatedTokens,
+    });
+    if (!outcome.ok) {
+      return errorResponse(protocol, outcome.status || 503, "overloaded_error", outcome.error || "Fusion failed.");
+    }
+    const content = outcome.content || "";
+    const promptTokens = outcome.promptTokens || estimatedTokens;
+    const completionTokens = outcome.completionTokens || Math.max(1, Math.round(content.length / 4));
+    const headers: Record<string, string> = {
+      "X-Omni-Cache": "BYPASS",
+      "X-Omni-Provider": "fusion",
+      "X-Omni-Key-Label": "fusion",
+      "X-Omni-Latency-Ms": String(Date.now() - started),
+      "X-Omni-Failover-Count": "0",
+      "X-Routed-Via": `fusion/${outcome.provider || "fusion"}`,
+      "X-Fallback-Attempts": "0",
+      "X-Fallback-Trail": `fusion/${outcome.model || "fusion"}:200`,
+      "X-Fallback-Detail": JSON.stringify([
+        { provider: "fusion", model: outcome.model || "fusion", outcome: "200", ms: Date.now() - started },
+      ]),
+      ...(outcome.judge ? { "X-Fusion-Judge": outcome.judge } : {}),
+      ...compressionHeaders(),
+    };
+    if (outcome.panel) headers["X-Fusion-Panel"] = JSON.stringify(outcome.panel);
+    await recordTokens(session.userId, "gateway_key", session.keyId, promptTokens + completionTokens);
+    await writeLog({
+      userId: session.userId,
+      gatewayKeyId: session.keyId,
+      requestedModel,
+      routedProvider: "fusion",
+      routedModel: outcome.model || "fusion",
+      keyLabel: "fusion",
+      statusCode: 200,
+      latencyMs: Date.now() - started,
+      ttftMs: Date.now() - started,
+      promptTokens,
+      completionTokens,
+      failoverAttempts: 0,
+      cacheHit: false,
+      trace: `fusion/${outcome.model || "fusion"} [200]${outcome.judge ? ` -> judge:${outcome.judge}` : ""}`,
+    });
+    if (body.stream === true) {
+      if (protocol === "anthropic") {
+        return sseResponse(
+          anthropicSseFromText({ model: requestedModel, reply: content, promptTokens, completionTokens }),
+          headers,
+          protocol,
+        );
+      }
+      return sseResponse(
+        buildStream({ protocol, model: requestedModel, reply: content, promptTokens, completionTokens }),
+        headers,
+        protocol,
+      );
+    }
+    const payload =
+      protocol === "openai"
+        ? {
+            ...responsePayload(protocol, requestedModel, content, promptTokens, completionTokens, "fusion"),
+            ...(outcome.panel ? { fusion: { panel: outcome.panel, judge: outcome.judge ?? null } } : {}),
+          }
+        : responsePayload(protocol, requestedModel, content, promptTokens, completionTokens, "fusion");
+    return finalizeJson(200, payload as Record<string, unknown>, {
+      "content-type": "application/json",
+      ...headers,
+    });
+  }
+
+  const route = await resolveRoute(requestedModel, session.userId, body, { sessionKey });
   if (!route) {
     const virtual = isVirtualModel(requestedModel);
+    const autoSuffix = lowerModel.startsWith("auto:") ? lowerModel.slice(5) : "";
+    if (autoSuffix && !resolveAutoStrategy(autoSuffix) && !["free", "reasoning"].includes(autoSuffix) && !isVirtualModel(requestedModel)) {
+      return errorResponse(
+        protocol,
+        400,
+        "invalid_request_error",
+        `Unknown routing strategy or fallback profile "${autoSuffix}".`,
+      );
+    }
     return errorResponse(
       protocol,
       404,
@@ -1291,8 +1625,24 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   }
 
   /* ---- cache lookup ---- */
-  const useCache = route.enableCache || body.omni_cache === true;
+  const cacheHeader = (req.headers.get("x-freellm-cache") ?? "").trim().toLowerCase();
+  const useCache = cacheHeader !== "off" && (route.enableCache || body.omni_cache === true || settings.cache_enabled);
+  const cacheTtl = settings.cache_ttl_seconds > 0 ? settings.cache_ttl_seconds : route.cacheTtl;
   const ck = cacheKeyFor(body);
+  const debugHeaders = (
+    routedProvider: string,
+    routedModel: string,
+    traceList: Array<{ provider: string; model: string; outcome: string }>,
+  ) => {
+    const trail = traceList.length
+      ? traceList.map((t) => `${t.provider}/${t.model}[${t.outcome}]`).join(" -> ")
+      : `${routedProvider}/${routedModel}[200]`;
+    return {
+      "X-Routed-Via": `${routedProvider}/${routedModel}`,
+      "X-Fallback-Trail": trail,
+      ...(settings.expose_fallback_detail_header ? { "X-Fallback-Detail": JSON.stringify(traceList) } : {}),
+    };
+  };
   if (useCache) {
     const hit = await cacheGet(ck, session.userId);
     if (hit) {
@@ -1305,6 +1655,8 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         "x-routed-provider": hit.provider || "cache",
         "x-routed-model": hit.model || requestedModel,
         "x-fallback-attempts": "0",
+        ...debugHeaders(hit.provider || "cache", hit.model || requestedModel, []),
+        ...compressionHeaders(),
       };
       await writeLog({
         userId: session.userId,
@@ -1332,22 +1684,54 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
             completionTokens: hit.completionTokens,
           }),
           headers,
+          protocol,
         );
       }
-      const payload =
-        protocol === "openai"
-          ? responsePayload(protocol, requestedModel, hit.content, hit.promptTokens, hit.completionTokens, hit.provider)
-          : responsePayload(protocol, requestedModel, hit.content, hit.promptTokens, hit.completionTokens, hit.provider);
-      return Response.json(payload, { status: 200, headers });
+      const payload = responsePayload(protocol, requestedModel, hit.content, hit.promptTokens, hit.completionTokens, hit.provider);
+      return finalizeJson(200, payload as Record<string, unknown>, { "content-type": "application/json", ...headers });
     }
   }
 
   /* ---- pool + live upstream failover (multiple keys per provider, then next hop) ---- */
   const poolRows = await repairProviderKeys(session.userId);
   const upstreamPayload = openAiPayloadFromRequest(protocol, body);
+  if (compressionMode !== "off" && Array.isArray(upstreamPayload.messages)) {
+    const comp = compressRequestBody({ messages: upstreamPayload.messages }, compressionMode);
+    if (Array.isArray(comp.body.messages)) upstreamPayload.messages = comp.body.messages;
+    compressionSaved = comp.savedChars;
+  }
+  if (
+    settings.context_handoff !== "off" &&
+    sessionKey &&
+    stickyBefore?.providerId &&
+    stickyBefore.modelId &&
+    route.chain[0] &&
+    (stickyBefore.providerId !== route.chain[0].provider_id || stickyBefore.modelId !== route.chain[0].model_id) &&
+    Array.isArray(upstreamPayload.messages)
+  ) {
+    const note = buildHandoffInstruction(
+      stickyBefore,
+      route.chain[0].provider_id,
+      route.chain[0].model_id,
+    );
+    if (note) upstreamPayload.messages = injectHandoffMessage(upstreamPayload.messages, note);
+  }
+  const allowedModelIds = session.allowedModels?.length ? new Set(session.allowedModels) : null;
   const traces: HopTrace[] = [];
   const isStream = body.stream === true;
   const now = new Date();
+  const detailTraces: Array<{ provider: string; model: string; key?: string; outcome: string; ms: number; error?: string }> = [];
+  const pushTrace = (provider: string, model: string, keyLabel: string, outcome: string, ms: number, error?: string) => {
+    traces.push({ provider, model, keyLabel, outcome, ms });
+    detailTraces.push({
+      provider,
+      model,
+      ...(keyLabel && keyLabel !== "—" ? { key: keyLabel } : {}),
+      outcome,
+      ms,
+      ...(error ? { error: error.slice(0, 240) } : {}),
+    });
+  };
 
   interface ChosenBase {
     hop: ChainHop;
@@ -1374,11 +1758,21 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   let chosen: Chosen | null = null;
   let lastFailure: FailureInfo | null = null;
 
+  const markKeySuccess = async (key: ProviderKey) => {
+    resetKeyFailures(key.id);
+    await db
+      .update(providerKeys)
+      .set({ failureCount: 0, lastFailureAt: null, status: "healthy", cooldownUntil: null })
+      .where(eq(providerKeys.id, key.id))
+      .catch(() => {});
+  };
+
   const recordFailure = async (
     key: ProviderKey,
     hop: ChainHop,
     result: UpstreamFailure,
     ms: number,
+    provider: ProviderDef,
   ) => {
     lastFailure = {
       status: result.status,
@@ -1402,73 +1796,106 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       else if (result.kind === "auth") outcome = "401";
       else if (result.kind === "network") outcome = "ERR";
       else outcome = String(result.status || 500);
-      const cooldownMs = result.retryAfterMs ?? nextCooldownMs(key.id);
+      const ladder = nextPersistedCooldownMs(key.failureCount, key.lastFailureAt);
+      const cooldownMs = result.retryAfterMs ?? ladder.cooldownMs;
       await db
         .update(providerKeys)
-        .set({ status: "cooldown", cooldownUntil: new Date(Date.now() + cooldownMs) })
+        .set({
+          status: "cooldown",
+          cooldownUntil: new Date(Date.now() + cooldownMs),
+          failureCount: ladder.nextFailureCount,
+          lastFailureAt: new Date(),
+        })
         .where(eq(providerKeys.id, key.id))
         .catch(() => {});
     } else if (result.kind === "client") {
       outcome = String(result.status || 400);
     }
-    traces.push({
-      provider: hop.provider_id,
-      model: hop.model_id,
-      keyLabel: key.label,
-      outcome,
-      ms,
-    });
+    pushTrace(hop.provider_id, hop.model_id, key.label, outcome, ms, result.message);
+    void provider;
   };
 
+  const providerCapsAll = settings.provider_caps ?? {};
   for (const hop of route.chain) {
     const hopKeyIds = hop.key_ids?.length ? new Set(hop.key_ids) : null;
     const candidates = poolRows.filter(
-      (k) => k.providerId === hop.provider_id && (!hopKeyIds || hopKeyIds.has(k.id)),
+      (k) =>
+        k.providerId === hop.provider_id &&
+        (!hopKeyIds || hopKeyIds.has(k.id)) &&
+        (!allowedModelIds || allowedModelIds.has(`${k.providerId}/${hop.model_id}`) || allowedModelIds.has(hop.model_id)),
     );
     if (!candidates.length) {
-      traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: "—", outcome: "NO_KEY", ms: 0 });
+      pushTrace(hop.provider_id, hop.model_id, "—", "NO_KEY", 0);
       continue;
     }
     const provider = providerById(hop.provider_id);
     if (!provider) {
-      traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: "—", outcome: "NO_PROVIDER", ms: 0 });
+      pushTrace(hop.provider_id, hop.model_id, "—", "NO_PROVIDER", 0);
       continue;
     }
     const ordered = orderedKeys(candidates, route.strategy, now);
     if (!ordered.length) {
       const worst = candidates[0];
       const st = effectiveStatus(worst, now);
-      traces.push({
-        provider: hop.provider_id,
-        model: hop.model_id,
-        keyLabel: worst.label,
-        outcome: st === "invalid" ? "401" : st === "exhausted" ? "429" : "COOLDOWN",
-        ms: 0,
-      });
+      pushTrace(
+        hop.provider_id,
+        hop.model_id,
+        worst.label,
+        st === "invalid" ? "401" : st === "exhausted" ? "429" : "COOLDOWN",
+        0,
+      );
       continue;
     }
 
     let triedAny = false;
     for (const key of ordered) {
       if (key.enabledModels != null && !key.enabledModels.some((m) => normalizeModelId(m) === hop.model_id)) {
-        traces.push({
-          provider: hop.provider_id,
-          model: hop.model_id,
-          keyLabel: key.label,
-          outcome: "MODEL_OFF",
-          ms: 0,
-        });
+        pushTrace(hop.provider_id, hop.model_id, key.label, "MODEL_OFF", 0);
         continue;
       }
       const apiKey = decrypt(key.encryptedApiKey);
       if (!apiKey && !provider.keyless) {
-        traces.push({
-          provider: hop.provider_id,
-          model: hop.model_id,
-          keyLabel: key.label,
-          outcome: "BAD_KEY",
-          ms: 0,
-        });
+        pushTrace(hop.provider_id, hop.model_id, key.label, "BAD_KEY", 0);
+        continue;
+      }
+      // Per-key and provider-wide rate limits (learned caps configurable in settings).
+      const keyLimits = {
+        rpm: limitSpecFromProviderKey(key).rpm,
+        rpd: limitSpecFromProviderKey(key).rpd,
+        tpm: limitSpecFromProviderKey(key).tpm,
+        tpd: limitSpecFromProviderKey(key).tpd,
+      };
+      const keyCheck = await consumeRequest(session.userId, "provider_key", key.id, keyLimits, estimatedTokens);
+      if (!keyCheck.ok) {
+        const sec = keyCheck.retryAfterSec ?? 60;
+        lastFailure = {
+          status: 429,
+          kind: "rate_limit",
+          message: `provider key ${keyCheck.reason?.toUpperCase()} limit reached (${keyCheck.limit ?? "?"})`,
+          retryAfterMs: sec * 1000,
+        };
+        pushTrace(hop.provider_id, hop.model_id, key.label, `429`, 0, lastFailure.message);
+        continue;
+      }
+      const capSpec = (providerCapsAll as Record<string, unknown>)[provider.id];
+      const capCheck = capSpec
+        ? await consumeRequest(
+            session.userId,
+            "provider",
+            provider.id,
+            cleanLimitSpec(capSpec),
+            estimatedTokens,
+          )
+        : { ok: true as const };
+      if (!capCheck.ok) {
+        const sec = capCheck.retryAfterSec ?? 60;
+        lastFailure = {
+          status: 429,
+          kind: "rate_limit",
+          message: `provider ${provider.id} ${capCheck.reason?.toUpperCase()} cap reached (${capCheck.limit ?? "?"})`,
+          retryAfterMs: sec * 1000,
+        };
+        pushTrace(hop.provider_id, hop.model_id, key.label, "429", 0, lastFailure.message);
         continue;
       }
       triedAny = true;
@@ -1486,33 +1913,27 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       if (isStream) {
         const result = await callProviderChatStream(callBase);
         if (result.ok) {
-          resetKeyFailures(key.id);
+          await markKeySuccess(key);
           await updateModelMetric(session.userId, hop.provider_id, hop.model_id, {
             success: true,
             latencyMs: result.latencyMs,
             status: 200,
           }).catch(() => {});
           if (result.mode === "stream" && result.stream) {
-            chosen = {
-              hop,
-              key,
-              latencyMs: result.latencyMs,
-              mode: "stream",
-              stream: result.stream,
-            };
+            chosen = { hop, key, latencyMs: result.latencyMs, mode: "stream", stream: result.stream };
           } else if (result.json) {
             chosen = { hop, key, latencyMs: result.latencyMs, mode: "stream-json", raw: result.json };
           }
           if (chosen) break;
           continue;
         }
-        await recordFailure(key, hop, result, Date.now() - attemptStart);
+        await recordFailure(key, hop, result, Date.now() - attemptStart, provider);
         continue;
       }
 
       const result = await callProviderChat(callBase);
       if (result.ok) {
-        resetKeyFailures(key.id);
+        await markKeySuccess(key);
         await updateModelMetric(session.userId, hop.provider_id, hop.model_id, {
           success: true,
           latencyMs: result.latencyMs,
@@ -1530,7 +1951,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         };
         break;
       }
-      await recordFailure(key, hop, result, Date.now() - attemptStart);
+      await recordFailure(key, hop, result, Date.now() - attemptStart, provider);
     }
     if (chosen) break;
     if (!triedAny) continue;
@@ -1539,7 +1960,6 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   if (!chosen) {
     const trace = traces.map((t) => `${t.provider}/${t.model} [${t.outcome}]`).join(" -> ");
     const failure = lastFailure as FailureInfo | null;
-    const failureStatus = failure?.status ?? 0;
     const errorMessage = failure
       ? `all_keys_failed: ${failure.message.slice(0, 300)}`
       : "all_keys_unavailable: every hop in the fallback chain is cooling down, invalid or has no enabled key";
@@ -1566,6 +1986,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         503,
         "overloaded_error",
         `All keys in the fallback chain are unavailable. Hops: ${trace || "chain empty"}`,
+        debugHeaders("none", "none", detailTraces),
       );
     }
     if (failure.kind === "rate_limit") {
@@ -1574,6 +1995,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         429,
         "rate_limit_error",
         `All keys/hops are rate-limited or out of quota — last error: ${failure.message}`,
+        { ...retryAfterHeader(Math.ceil((failure.retryAfterMs ?? 60_000) / 1000)), ...debugHeaders(traces.at(-1)?.provider ?? "none", traces.at(-1)?.model ?? requestedModel, detailTraces) },
       );
     }
     if (failure.kind === "client") {
@@ -1584,6 +2006,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         isModelProblem ? 404 : 400,
         isModelProblem ? "model_not_found_error" : "invalid_request_error",
         `Upstream rejected the request — last error: ${failure.message}`,
+        debugHeaders(traces.at(-1)?.provider ?? "none", traces.at(-1)?.model ?? requestedModel, detailTraces),
       );
     }
     if (failure.kind === "auth") {
@@ -1592,6 +2015,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         502,
         "upstream_auth_error",
         `Upstream provider rejected its stored key — last error: ${failure.message}`,
+        debugHeaders(traces.at(-1)?.provider ?? "none", traces.at(-1)?.model ?? requestedModel, detailTraces),
       );
     }
     if (failure.kind === "config") {
@@ -1602,6 +2026,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       502,
       "provider_error",
       `All keys/hops failed — last error: ${failure.message}`,
+      debugHeaders(traces.at(-1)?.provider ?? "none", traces.at(-1)?.model ?? requestedModel, detailTraces),
     );
   }
 
@@ -1622,10 +2047,26 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     "x-routed-provider": chosen.hop.provider_id,
     "x-routed-model": chosen.hop.model_id,
     "x-fallback-attempts": String(failoverCount),
+    "X-Routed-Via": `${chosen.hop.provider_id}/${chosen.hop.model_id}`,
+    "X-Fallback-Trail": traces.length
+      ? traces.map((t) => `${t.provider}/${t.model}[${t.outcome}]`).join(" -> ")
+      : `${chosen.hop.provider_id}/${chosen.hop.model_id}[200]`,
+    "X-Fallback-Detail": JSON.stringify([
+      ...detailTraces,
+      {
+        provider: chosen.hop.provider_id,
+        model: chosen.hop.model_id,
+        key: chosen.key.label,
+        outcome: "200",
+        ms: roundedLatency,
+      },
+    ]),
+    ...(route.routeLabel ? { "X-Routing-Route": route.routeLabel } : {}),
+    ...compressionHeaders(),
   };
 
-  const bumpKey = (promptTokens: number, completionTokens: number, latency: number) =>
-    db
+  const bumpKey = async (promptTokens: number, completionTokens: number, latency: number) => {
+    await db
       .update(providerKeys)
       .set({
         dailyRequestsUsed: effectiveDailyUsed(chosen!.key, now) + 1,
@@ -1634,9 +2075,23 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         lastUsedAt: new Date(),
         status: "healthy",
         cooldownUntil: null,
+        failureCount: 0,
+        lastFailureAt: null,
       })
       .where(eq(providerKeys.id, chosen!.key.id))
       .catch(() => {});
+    await db
+      .update(gatewayKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(gatewayKeys.id, session.keyId))
+      .catch(() => {});
+    const total = promptTokens + completionTokens;
+    await Promise.all([
+      recordTokens(session.userId, "gateway_key", session.keyId, total),
+      recordTokens(session.userId, "provider_key", chosen!.key.id, total),
+      recordTokens(session.userId, "provider", chosen!.hop.provider_id, total),
+    ]);
+  };
 
   /* ---- streaming responses ---- */
   if (chosen.mode === "stream") {
@@ -1664,6 +2119,15 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
           trace,
         }).catch(() => {});
         await bumpKey(promptTokens, completionTokens, roundedLatency);
+        if (sessionKey) {
+          await recordSessionSuccess(
+            session.userId,
+            sessionKey,
+            chosenStream.hop.provider_id,
+            chosenStream.hop.model_id,
+            text,
+          );
+        }
         if (useCache && text) {
           await cachePut(
             ck,
@@ -1675,7 +2139,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
               promptTokens,
               completionTokens,
             },
-            route.cacheTtl,
+            cacheTtl,
           ).catch(() => {});
         }
       },
@@ -1730,8 +2194,20 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         promptTokens,
         completionTokens,
       },
-      route.cacheTtl,
+      cacheTtl,
     ).catch(() => {});
+  }
+
+  await writeLog(logRow).catch(() => {});
+  await bumpKey(promptTokens, completionTokens, roundedLatency);
+  if (sessionKey) {
+    await recordSessionSuccess(
+      session.userId,
+      sessionKey,
+      chosen.hop.provider_id,
+      chosen.hop.model_id,
+      chosenContent,
+    );
   }
 
   if (isStream && chosen.mode === "stream-json") {
@@ -1742,10 +2218,6 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       reply: chosenContent,
       promptTokens,
       completionTokens,
-      onDone: async () => {
-        await writeLog(logRow).catch(() => {});
-        await bumpKey(promptTokens, completionTokens, roundedLatency);
-      },
     });
     return sseResponse(synthesized, headers, protocol);
   }
@@ -1755,12 +2227,102 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       ? enrichOpenAiResponse(rawJson, requestedModel, chosenContent, promptTokens, completionTokens, chosen.hop.provider_id)
       : anthropicResponseFromOpenAi(rawJson, requestedModel, chosenContent, promptTokens, completionTokens);
 
-  await writeLog(logRow).catch(() => {});
-  await bumpKey(promptTokens, completionTokens, roundedLatency);
+  return finalizeJson(200, payload, { "content-type": "application/json", ...headers });
+}
 
-  return Response.json(payload, {
-    status: 200,
-    headers: { "content-type": "application/json", ...headers },
+
+async function runFusionInGateway(input: {
+  userId: string;
+  requestedModel: string;
+  body: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  saved: import("./rate-limit").FusionConfig;
+  estimatedTokens: number;
+}): Promise<FusionOutcome> {
+  const inlineJudge = input.requestedModel.toLowerCase().startsWith("fusion:")
+    ? input.requestedModel.slice("fusion:".length).trim()
+    : "";
+  const body: Record<string, unknown> = { ...input.body };
+  if (inlineJudge) {
+    const prior = body.fusion && typeof body.fusion === "object" && !Array.isArray(body.fusion) ? (body.fusion as Record<string, unknown>) : {};
+    body.fusion = { ...prior, judge: inlineJudge };
+  }
+
+  const autoRoute = await resolveRoute("auto", input.userId, body).catch(() => null);
+  const autoPanel = autoRoute ? autoRoute.chain.map((h) => `${h.provider_id}/${h.model_id}`).slice(0, 12) : [];
+  const pool = await repairProviderKeys(input.userId).catch(() => []);
+
+  return runFusion({
+    body,
+    messages: input.messages,
+    saved: input.saved,
+    autoPanel,
+    executor: async (model, messages, options) => {
+      const route = await resolveRoute(model, input.userId, body).catch(() => null);
+      if (!route) return { ok: false, status: 404, error: `No route for ${model}` };
+      const now = new Date();
+      for (const hop of route.chain) {
+        const provider = providerById(hop.provider_id);
+        if (!provider) continue;
+        const candidates = pool.filter((k) => k.providerId === hop.provider_id && (!hop.key_ids?.length || hop.key_ids.includes(k.id)));
+        for (const key of orderedKeys(candidates, route.strategy, now)) {
+          if (key.enabledModels != null && !key.enabledModels.some((m) => normalizeModelId(m) === hop.model_id)) continue;
+          const apiKey = decrypt(key.encryptedApiKey);
+          if (!apiKey && !provider.keyless) continue;
+          const payload: Record<string, unknown> = { messages };
+          if (options?.temperature !== undefined) payload.temperature = options.temperature;
+          if (options?.max_tokens !== undefined) payload.max_tokens = options.max_tokens;
+          const res = await callProviderChat({
+            provider,
+            model: hop.model_id,
+            apiKey,
+            customBaseUrl: key.customBaseUrl,
+            payload,
+            timeoutMs: hop.timeout_ms,
+          });
+          if (res.ok) {
+            return {
+              ok: true,
+              status: 200,
+              content: res.content,
+              promptTokens: res.promptTokens,
+              completionTokens: res.completionTokens,
+            };
+          }
+        }
+      }
+      return { ok: false, status: 502, error: `All panel routes failed for ${model}` };
+    },
+  });
+}
+
+function anthropicSseFromText(opts: {
+  model: string;
+  reply: string;
+  promptTokens: number;
+  completionTokens: number;
+}): ReadableStream {
+  const id = `msg_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  const chunks = tokenize(opts.reply);
+  return new ReadableStream({
+    async start(controller) {
+      const enc = new TextEncoder();
+      const send = (s: string) => controller.enqueue(enc.encode(s));
+      try {
+        send(sseLine("message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model: opts.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: opts.promptTokens, output_tokens: 0 } } }));
+        send(sseLine("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+        for (const c of chunks) {
+          await sleep(2);
+          send(sseLine("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: c } }));
+        }
+        send(sseLine("content_block_stop", { type: "content_block_stop", index: 0 }));
+        send(sseLine("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: opts.completionTokens } }));
+        send(sseLine("message_stop", { type: "message_stop" }));
+      } finally {
+        try { controller.close(); } catch { /* closed */ }
+      }
+    },
+    cancel() { /* client disconnected */ },
   });
 }
 
@@ -1774,14 +2336,14 @@ function sseResponse(stream: ReadableStream, headers: Record<string, string>, pr
   return new Response(stream, { status: 200, headers: { "content-type": contentType(protocol), ...headers } });
 }
 
-function errorResponse(protocol: "openai" | "anthropic", status: number, type: string, message: string): Response {
+function errorResponse(protocol: "openai" | "anthropic", status: number, type: string, message: string, extraHeaders: Record<string, string> = {}): Response {
   const payload =
     protocol === "openai"
       ? { error: { message, type, param: null, code: status } }
       : { type: "error", error: { type, message } };
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { "content-type": "application/json", "x-omni-cache": "BYPASS" },
+    headers: { "content-type": "application/json", "x-omni-cache": "BYPASS", ...extraHeaders },
   });
 }
 
@@ -1871,24 +2433,20 @@ function buildStream(opts: {
   });
 }
 
-/* --------------------------- gateway /v1/models --------------------------- */
 
-export async function handleGatewayModels(
-  req: Request,
-  opts: { includeVirtual?: boolean } = {},
-): Promise<Response> {
-  const auth = await authenticate(req);
-  if ("status" in auth) {
-    return Response.json(
-      { error: { message: auth.message, type: "authentication_error" } },
-      { status: auth.status },
-    );
-  }
+export interface AvailableModel {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  keyLabel: string;
+  detail?: ModelDetail;
+}
 
-  const userId = auth.ok.userId;
+/** Live provider models across every active key, deduped by provider/model slug. */
+export async function collectAvailableModels(userId: string): Promise<AvailableModel[]> {
   const keys = await repairProviderKeys(userId);
-  const direct = new Map<string, Record<string, unknown>>();
-
+  const seen = new Set<string>();
+  const out: AvailableModel[] = [];
   await Promise.all(
     keys
       .filter((k) => k.isActive)
@@ -1896,6 +2454,7 @@ export async function handleGatewayModels(
         const provider = providerById(k.providerId);
         if (!provider) return;
         let models: string[];
+        let details: ModelDetail[] = [];
         if (k.enabledModels != null) {
           models = sanitizeEnabledModels(k.enabledModels).next ?? [];
         } else {
@@ -1909,25 +2468,101 @@ export async function handleGatewayModels(
           );
           if (!res.ok) return;
           models = res.models;
+          details = res.details;
         }
+        const detailById = new Map(details.map((d) => [d.id, d]));
         for (const modelId of models) {
           const slug = `${provider.id}/${modelId}`;
-          if (direct.has(slug)) continue;
-          direct.set(slug, {
-            id: slug,
-            object: "model",
-            created: 1735689600,
-            owned_by: provider.id,
-            metadata: { provider: provider.name, model: modelId, key_label: k.label },
+          if (seen.has(slug)) continue;
+          seen.add(slug);
+          out.push({
+            providerId: provider.id,
+            providerName: provider.name,
+            modelId,
+            keyLabel: k.label,
+            detail: detailById.get(modelId),
           });
         }
       }),
   );
+  return out.sort(
+    (a, b) => a.providerId.localeCompare(b.providerId) || a.modelId.localeCompare(b.modelId),
+  );
+}
 
-  const data: Array<Record<string, unknown>> = [...direct.values()];
+function modelKind(modelId: string, detail?: ModelDetail): "chat" | "embedding" | "image" | "audio" {
+  const type = (detail?.type ?? "").toLowerCase();
+  const id = modelId.toLowerCase();
+  if (/embed/.test(type) || /(?:^|[-_/])(embed|embedding|embeddings|rerank|bge|e5)(?:$|[-_/:\d])/.test(id)) return "embedding";
+  if (/image|video|diffus/.test(type) || /dall-e|dalle|stable-diffusion|sdxl|flux|imagen|image/.test(id)) return "image";
+  if (/audio|speech|tts|transcri/.test(type) || /whisper|tts|speech|transcribe|audio/.test(id)) return "audio";
+  return "chat";
+}
+
+export async function handleGatewayModels(
+  req: Request,
+  opts: { includeVirtual?: boolean } = {},
+): Promise<Response> {
+  const auth = await authenticate(req);
+  if ("status" in auth) {
+    return Response.json(
+      { error: { message: auth.message, type: "authentication_error" } },
+      { status: auth.status },
+    );
+  }
+
+  const url = new URL(req.url);
+  const providerFilter = (url.searchParams.get("provider") ?? "").trim().toLowerCase();
+  const typeFilter = (url.searchParams.get("type") ?? "").trim().toLowerCase();
+  const kindFilter =
+    typeFilter === "embeddings" ? "embedding" : typeFilter === "images" ? "image" : typeFilter === "audio" ? "audio" : typeFilter;
+  const availableOnly = ["1", "true", "yes"].includes((url.searchParams.get("available") ?? "").toLowerCase());
+
+  const models = await collectAvailableModels(auth.ok.userId);
+  const data: Array<Record<string, unknown>> = [];
+  const providersByModel = new Map<string, Set<string>>();
+  for (const m of models) {
+    if (providerFilter && m.providerId !== providerFilter) continue;
+    if (kindFilter && modelKind(m.modelId, m.detail) !== kindFilter) continue;
+    const slug = `${m.providerId}/${m.modelId}`;
+    data.push({
+      id: slug,
+      object: "model",
+      created: 1735689600,
+      owned_by: m.providerId,
+      metadata: {
+        provider: m.providerName,
+        model: m.modelId,
+        key_label: m.keyLabel,
+        type: modelKind(m.modelId, m.detail),
+        ...(m.detail ? { context: m.detail.context, input_price: m.detail.inputPrice, output_price: m.detail.outputPrice } : {}),
+      },
+      ...(m.detail ? { detail: m.detail } : {}),
+    });
+    const set = providersByModel.get(m.modelId) ?? new Set<string>();
+    set.add(m.providerId);
+    providersByModel.set(m.modelId, set);
+  }
+
+  // Unified ids: a model served by more than one provider collapses into one entry.
+  if (!providerFilter) {
+    for (const [modelId, providerIds] of providersByModel) {
+      if (providerIds.size < 2) continue;
+      if (kindFilter && kindFilter !== "chat" && kindFilter !== "embedding" && kindFilter !== "image" && kindFilter !== "audio") continue;
+      data.push({
+        id: modelId,
+        object: "model",
+        created: 1735689600,
+        owned_by: "omnifree",
+        metadata: { unified: true, providers: [...providerIds], model: modelId },
+      });
+    }
+  }
+
   // Virtual models are advertised on the /api/v1 alias so clients can request auto routes.
-  if (opts.includeVirtual) {
+  if (opts.includeVirtual && !kindFilter && !providerFilter) {
     for (const v of VIRTUAL_MODELS) {
+      if (availableOnly && v.id !== "fusion" && !models.length) continue;
       data.push({
         id: v.id,
         object: v.object,
