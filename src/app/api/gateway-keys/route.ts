@@ -30,6 +30,9 @@ export async function GET() {
         // only the authenticated owner can recover the secret from the vault
         secret: decrypt(k.encryptedSecret),
         rpmLimit: k.rpmLimit,
+        rpdLimit: k.rpdLimit,
+        tpmLimit: k.tpmLimit,
+        tpdLimit: k.tpdLimit,
         isActive: k.isActive,
         createdAt: k.createdAt,
         lastUsedAt: k.lastUsedAt,
@@ -43,6 +46,14 @@ interface Body {
   id?: string;
   name?: string;
   rpmLimit?: number;
+  rpdLimit?: number;
+  tpmLimit?: number;
+  tpdLimit?: number;
+}
+
+function cap(v: unknown, fallback: number): number {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 export async function POST(req: Request) {
@@ -73,7 +84,10 @@ export async function POST(req: Request) {
       keyHash: sha256(secret),
       keyPrefix: `${secret.slice(0, 13)}...`,
       encryptedSecret: encrypt(secret),
-      rpmLimit: body.rpmLimit ?? 60,
+      rpmLimit: cap(body.rpmLimit, 60),
+      rpdLimit: cap(body.rpdLimit, 0),
+      tpmLimit: cap(body.tpmLimit, 0),
+      tpdLimit: cap(body.tpdLimit, 0),
       isActive: true,
     })
     .returning();

@@ -154,6 +154,59 @@ for await (const chunk of stream) {
   -H "content-type: application/json" \\
   -d '{"model":"default","max_tokens":512,"messages":[{"role":"user","content":"hello"}],"stream":true}'`,
     },
+    {
+      id: "gemini",
+      title: "Gemini · native v1beta",
+      hint: "same key, Google-shaped payloads",
+      lang: "bash",
+      code: `curl "${origin}/api/v1beta/models/default:generateContent" \\
+  -H "x-goog-api-key: ${key}" \\
+  -H "content-type: application/json" \\
+  -d '{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
+
+# stream:  :streamGenerateContent
+# tokens:  :countTokens
+# models:  GET ${origin}/api/v1beta/models`,
+    },
+    {
+      id: "ollama",
+      title: "Ollama",
+      hint: "point OLLAMA_HOST at this origin",
+      lang: "bash",
+      code: `export OLLAMA_HOST=${origin}
+
+ollama list                 # GET  /api/tags
+ollama run default "hello"  # POST /api/chat, NDJSON stream`,
+    },
+    {
+      id: "mcp",
+      title: "MCP client",
+      hint: "stateless JSON-RPC 2.0 over POST",
+      lang: "json",
+      code: `{
+  "mcpServers": {
+    "omnifree": {
+      "url": "${origin}/mcp",
+      "headers": { "Authorization": "Bearer ${key}" }
+    }
+  }
+}
+
+// tools: list_models, chat`,
+    },
+    {
+      id: "embeddings",
+      title: "Embeddings · images · audio",
+      hint: "same auth, same failover",
+      lang: "bash",
+      code: `curl ${openaiBase}/embeddings \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "content-type: application/json" \\
+  -d '{"model":"default","input":["hello"]}'
+
+# also: /images/generations, /audio/speech, /audio/transcriptions,
+#       /videos/generations, /responses, /completions`,
+    },
   ];
 
   return (
@@ -161,7 +214,7 @@ for await (const chunk of stream) {
       <PageHead
         eyebrow="PAGE 06 · QUICK CONNECT & AGENT CONFIGS"
         title="Connect"
-        desc="Issue a gateway key once, then point every tool you own at the same endpoint — OpenAI protocol or Anthropic protocol, identical pooling underneath."
+        desc="Issue a gateway key once, then point every tool you own at the same endpoint — OpenAI protocol, Anthropic protocol, native Gemini or Ollama, identical pooling underneath."
         right={
           <span className="flex items-center gap-2 border border-led/40 bg-led/10 px-3 py-2 font-mono text-[10px] tracking-[0.14em] text-led uppercase">
             <ShieldCheck size={12} /> RLS scoped to your session
@@ -319,6 +372,9 @@ for await (const chunk of stream) {
               <Pill tone="green">POST {openaiBase}/chat/completions</Pill>
               <Pill tone="green">POST {fnBase}/v1/messages</Pill>
               <Pill tone="green">GET {openaiBase}/models</Pill>
+              <Pill tone="green">POST {origin}/api/v1beta/…:generateContent</Pill>
+              <Pill tone="green">POST {origin}/api/chat</Pill>
+              <Pill tone="green">POST {origin}/mcp</Pill>
             </div>
           </div>
           <div className="border border-hair bg-well/85 p-4">

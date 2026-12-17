@@ -11,6 +11,7 @@ import {
   Terminal,
   PlugZap,
   LogOut,
+  SlidersHorizontal,
 } from "lucide-react";
 import { Led, Silk } from "./ui";
 
@@ -40,6 +41,7 @@ const NAV = [
   { href: "/keys", label: "Key Pool", icon: KeyRound },
   { href: "/models", label: "Model Explorer", icon: Boxes },
   { href: "/routing", label: "Routing Studio", icon: Route },
+  { href: "/control", label: "Gateway Control", icon: SlidersHorizontal },
   { href: "/playground", label: "Playground", icon: Terminal },
   { href: "/connect", label: "Connect", icon: PlugZap },
 ];
@@ -169,7 +171,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </Link>
           <div className="hidden items-baseline gap-2 sm:flex">
             <span className="font-mono text-[12px] font-bold tracking-[0.16em] text-ink">OMNIFREE</span>
-            <Silk className="text-ghost">GATEWAY · v2.0.0</Silk>
+            <Silk className="text-ghost">GATEWAY · v2.0.1</Silk>
           </div>
 
           <div className="flex items-center gap-3 overflow-hidden border-l border-hair pl-4">

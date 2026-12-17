@@ -154,6 +154,10 @@ export default function PlaygroundPage() {
         "x-omni-failover-count",
         "x-omni-cache",
         "x-omni-trace",
+        "x-routed-via",
+        "x-fallback-trail",
+        "x-fallback-detail",
+        "x-freellm-compress",
       ]) {
         h[k] = res.headers.get(k) ?? "—";
       }
@@ -279,6 +283,14 @@ export default function PlaygroundPage() {
                     <option value="default">
                       default — {defaultModel ?? "not set (choose on Default Model page)"}
                     </option>
+                  </optgroup>
+                  <optgroup label="Virtual routes">
+                    <option value="auto">auto — smart routing</option>
+                    <option value="auto:fast">auto:fast</option>
+                    <option value="auto:smart">auto:smart</option>
+                    <option value="auto:cheap">auto:cheap</option>
+                    <option value="auto:reliable">auto:reliable</option>
+                    <option value="fusion">fusion — panel + judge</option>
                   </optgroup>
                   <optgroup label="Enabled provider models">
                     {models.map((m) => (
