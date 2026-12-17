@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
-export function issueSecret() {
+function issueSecret() {
   return `sk-omni-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
 }
 
