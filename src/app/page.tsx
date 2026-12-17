@@ -174,7 +174,7 @@ export default function LandingPage() {
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 text-led">
             <OmniMark size={16} />
-            <Silk className="text-ghost">OMNIFREE GATEWAY · BUILD 1.0.1</Silk>
+            <Silk className="text-ghost">OMNIFREE GATEWAY · BUILD 1.0.2</Silk>
           </div>
           <div className="flex gap-5">
             {["/dashboard", "/keys", "/models", "/routing", "/playground", "/connect"].map((h) => (
