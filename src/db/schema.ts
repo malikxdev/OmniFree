@@ -314,6 +314,8 @@ export const fallbackProfiles = pgTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     strategy: text("strategy").notNull().default("priority"),
+    /** Free-text routing rule note shown in the console; never parsed by the router. */
+    match: text("match"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.userId, t.name] })],

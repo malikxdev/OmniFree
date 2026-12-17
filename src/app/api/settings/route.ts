@@ -1,5 +1,7 @@
 import { getSessionUser, unauthorized } from "@/lib/auth";
+import { providerById } from "@/lib/catalog";
 import {
+  cleanLimitSpec,
   currentUsage,
   DEFAULT_APP_SETTINGS,
   getAppSettings,
@@ -11,6 +13,23 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const SETTING_KEYS = Object.keys(DEFAULT_APP_SETTINGS) as Array<keyof AppSettings>;
+
+/** Per-provider caps: { providerId: { rpm, rpd, tpm, tpd } }, unknown providers and 0s dropped. */
+function cleanProviderCaps(value: unknown): Record<string, { rpm?: number; rpd?: number; tpm?: number; tpd?: number }> {
+  const out: Record<string, { rpm?: number; rpd?: number; tpm?: number; tpd?: number }> = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [providerId, spec] of Object.entries(value as Record<string, unknown>)) {
+    if (!providerById(providerId)) continue;
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) continue;
+    const clean = cleanLimitSpec(spec);
+    const kept: { rpm?: number; rpd?: number; tpm?: number; tpd?: number } = {};
+    for (const field of ["rpm", "rpd", "tpm", "tpd"] as const) {
+      if (clean[field]) kept[field] = clean[field];
+    }
+    if (Object.keys(kept).length) out[providerId] = kept;
+  }
+  return out;
+}
 
 export async function GET() {
   const user = await getSessionUser();
@@ -31,7 +50,8 @@ export async function PUT(req: Request) {
   const applied: string[] = [];
   for (const key of SETTING_KEYS) {
     if (!(key in body)) continue;
-    await setAppSetting(user.id, key, body[key]);
+    const value = key === "provider_caps" ? cleanProviderCaps(body[key]) : body[key];
+    await setAppSetting(user.id, key, value);
     applied.push(key);
   }
   if (!applied.length) {

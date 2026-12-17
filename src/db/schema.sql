@@ -292,6 +292,7 @@ create table public.fallback_profiles (
   name       text not null,
   chain      jsonb not null default '[]'::jsonb,
   strategy   text not null default 'priority',
+  match      text,
   updated_at timestamptz not null default now(),
   primary key (user_id, name)
 );

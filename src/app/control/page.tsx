@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Plus, RefreshCw, Save, Trash2 } from "lucide-react";
+import { Pencil, Plus, RefreshCw, Save, Trash2, Download, Upload } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Bar, Btn, CopyBtn, Field, inputCls, Led, Panel, Pill, Silk, type Tone } from "@/components/ui";
 import { fmtCompact, fmtInt, fmtMs } from "@/lib/format";
@@ -37,7 +37,16 @@ interface Profile {
   name: string;
   chain: Array<{ provider_id: string; model_id: string; timeout_ms?: number }>;
   strategy: string;
+  match: string;
   updated_at: string;
+}
+
+interface ProviderMeta {
+  id: string;
+  name: string;
+  short: string;
+  hasKeys: boolean;
+  count: number;
 }
 
 interface Analytics {
@@ -87,17 +96,38 @@ export default function GatewayControlPage() {
 
   const [newProfile, setNewProfile] = useState("");
   const [newChain, setNewChain] = useState("");
+  const [newMatch, setNewMatch] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [providers, setProviders] = useState<ProviderMeta[]>([]);
+  const [capDraft, setCapDraft] = useState<Record<string, { rpm: string; rpd: string; tpm: string; tpd: string }>>({});
+  const [backupBusy, setBackupBusy] = useState(false);
 
   const loadSettings = useCallback(async () => {
-    const [s, f, k] = await Promise.all([
+    const [s, f, k, m] = await Promise.all([
       fetch("/api/settings").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/fallback").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/gateway-keys").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/models").then((r) => (r.ok ? r.json() : null)),
     ]);
-    if (s?.settings) setSettings(s.settings);
+    if (s?.settings) {
+      setSettings(s.settings);
+      const caps: Record<string, { rpm: string; rpd: string; tpm: string; tpd: string }> = {};
+      for (const [pid, spec] of Object.entries(
+        (s.settings.provider_caps ?? {}) as Record<string, { rpm?: number; rpd?: number; tpm?: number; tpd?: number }>,
+      )) {
+        caps[pid] = {
+          rpm: spec.rpm ? String(spec.rpm) : "",
+          rpd: spec.rpd ? String(spec.rpd) : "",
+          tpm: spec.tpm ? String(spec.tpm) : "",
+          tpd: spec.tpd ? String(spec.tpd) : "",
+        };
+      }
+      setCapDraft(caps);
+    }
     if (f?.profiles) setProfiles(f.profiles);
     if (k?.keys) setKeys(k.keys.filter((x: GwKey) => x.isActive));
+    if (m?.providers) setProviders(m.providers.filter((p: ProviderMeta) => p.hasKeys));
   }, []);
 
   const loadAnalytics = useCallback(async (r: string) => {
@@ -185,7 +215,7 @@ export default function GatewayControlPage() {
     const res = await fetch("/api/fallback", {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: newProfile.trim(), chain }),
+      body: JSON.stringify({ name: newProfile.trim(), chain, match: newMatch }),
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -194,7 +224,98 @@ export default function GatewayControlPage() {
     }
     setNewProfile("");
     setNewChain("");
+    setNewMatch("");
+    setEditing(null);
     await loadSettings();
+  };
+
+  const editProfile = (p: Profile) => {
+    setEditing(p.name);
+    setNewProfile(p.name);
+    setNewChain(p.chain.map((h) => (h.provider_id === "*" ? h.model_id : `${h.provider_id}/${h.model_id}`)).join(", "));
+    setNewMatch(p.match ?? "");
+  };
+
+  const saveCaps = async () => {
+    if (!settings) return;
+    setError(null);
+    const provider_caps: Record<string, { rpm?: number; rpd?: number; tpm?: number; tpd?: number }> = {};
+    for (const [pid, draft] of Object.entries(capDraft)) {
+      const spec: { rpm?: number; rpd?: number; tpm?: number; tpd?: number } = {};
+      for (const field of ["rpm", "rpd", "tpm", "tpd"] as const) {
+        const n = Number(draft[field]);
+        if (Number.isFinite(n) && n > 0) spec[field] = Math.round(n);
+      }
+      if (Object.keys(spec).length) provider_caps[pid] = spec;
+    }
+    const res = await fetch("/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider_caps }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(d.error ?? "Could not save provider caps.");
+      return;
+    }
+    setSettings(d.settings);
+    setNotice("Provider caps saved.");
+    setTimeout(() => setNotice(null), 2400);
+  };
+
+  const downloadBackup = async () => {
+    setBackupBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/backup");
+      if (!res.ok) {
+        setError("Could not export backup.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `omnifree-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice("Backup downloaded.");
+      setTimeout(() => setNotice(null), 2400);
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const restoreBackup = async (file: File) => {
+    setBackupBusy(true);
+    setError(null);
+    try {
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        setError("That file is not valid JSON.");
+        return;
+      }
+      if (!window.confirm("Restore replaces all current keys, profiles and settings. Continue?")) return;
+      const res = await fetch("/api/backup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(parsed),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(d.error ?? "Restore failed.");
+        return;
+      }
+      const total = Object.values((d.restored ?? {}) as Record<string, number>).reduce((a, b) => a + b, 0);
+      setNotice(`Restored ${total} rows.`);
+      setTimeout(() => setNotice(null), 3200);
+      await loadSettings();
+    } finally {
+      setBackupBusy(false);
+    }
   };
 
   const removeProfile = async (name: string) => {
@@ -505,6 +626,93 @@ export default function GatewayControlPage() {
         </Section>
       </div>
 
+      {/* provider caps + backup */}
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <Section title="PROVIDER CAPS" meta="GLOBAL PER PROVIDER">
+          <p className="mb-3 text-[12px] leading-relaxed text-dim">
+            Ceilings applied across every key of a provider, even keys you add later. Leave blank for unlimited;
+            a provider-level 429 returns <span className="font-mono text-[11px] text-led">Retry-After</span>.
+          </p>
+          <div className="flex flex-col gap-3">
+            {providers.map((p) => {
+              const draft = capDraft[p.id] ?? { rpm: "", rpd: "", tpm: "", tpd: "" };
+              return (
+                <div key={p.id} className="border border-hair bg-well p-3">
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="font-mono text-[12px] text-ink">{p.name}</span>
+                    <span className="font-mono text-[10px] text-ghost">{p.short}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {(["rpm", "rpd", "tpm", "tpd"] as const).map((field) => (
+                      <label key={field} className="flex flex-col gap-1">
+                        <Silk>{field.toUpperCase()}</Silk>
+                        <input
+                          type="number"
+                          min={0}
+                          className={`${inputCls} h-8`}
+                          value={draft[field]}
+                          onChange={(e) =>
+                            setCapDraft((d) => ({ ...d, [p.id]: { ...draft, [field]: e.target.value } }))
+                          }
+                          placeholder="∞"
+                          autoComplete="off"
+                          data-lpignore="true"
+                          data-1p-ignore="true"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+            {providers.length === 0 && (
+              <p className="py-4 font-mono text-[11px] text-ghost">
+                {loading ? "loading providers…" : "add a provider key to set caps"}
+              </p>
+            )}
+          </div>
+          {providers.length > 0 && (
+            <div className="mt-3 flex justify-end">
+              <Btn variant="primary" onClick={saveCaps}>
+                <Save size={12} /> Save caps
+              </Btn>
+            </div>
+          )}
+        </Section>
+
+        <Section title="BACKUP & RESTORE" meta="JSON WORKSPACE SNAPSHOT">
+          <p className="mb-3 text-[12px] leading-relaxed text-dim">
+            Exports provider keys (still encrypted with the app Vault key), gateway keys, fallback chains, metrics and
+            settings. Request logs and caches are excluded. Restore replaces the current config.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Btn variant="primary" onClick={downloadBackup} disabled={backupBusy}>
+              <Download size={12} /> Export
+            </Btn>
+            <label
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 border border-hair px-3 font-mono text-[11px] uppercase tracking-[0.14em] text-dim transition-colors hover:border-hair2 hover:text-ink ${
+                backupBusy ? "pointer-events-none opacity-50" : ""
+              }`}
+            >
+              <Upload size={12} /> Restore
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) restoreBackup(file);
+                }}
+              />
+            </label>
+          </div>
+          <p className="mt-3 font-mono text-[10px] leading-relaxed text-ghost">
+            A backup without this deployment&apos;s VAULT_KEY cannot decrypt provider secrets.
+          </p>
+        </Section>
+      </div>
+
       {/* fallback profiles */}
       <Panel
         title="FALLBACK CHAINS"
@@ -516,7 +724,7 @@ export default function GatewayControlPage() {
           <table className="w-full min-w-[640px] border-collapse text-left">
             <thead>
               <tr className="border-b border-hair">
-                {["NAME", "CHAIN", "CALL IT WITH", ""].map((h) => (
+                {["NAME", "CHAIN", "RULE", "CALL IT WITH", ""].map((h) => (
                   <th key={h} className="silk px-4 py-2.5 font-normal">
                     {h}
                   </th>
@@ -537,21 +745,29 @@ export default function GatewayControlPage() {
                     </div>
                   </td>
                   <td className="px-4 py-2.5">
+                    <span className="text-[12px] text-dim">{p.match || <span className="text-ghost">—</span>}</span>
+                  </td>
+                  <td className="px-4 py-2.5">
                     <span className="flex items-center gap-2">
                       <code className="font-mono text-[11px] text-led">auto:{p.name}</code>
                       <CopyBtn text={`auto:${p.name}`} />
                     </span>
                   </td>
                   <td className="px-4 py-2.5 text-right">
-                    <Btn variant="danger" className="h-7 px-2" onClick={() => removeProfile(p.name)}>
-                      <Trash2 size={11} /> delete
-                    </Btn>
+                    <span className="flex justify-end gap-1">
+                      <Btn variant="ghost" className="h-7 px-2" onClick={() => editProfile(p)}>
+                        <Pencil size={11} /> edit
+                      </Btn>
+                      <Btn variant="danger" className="h-7 px-2" onClick={() => removeProfile(p.name)}>
+                        <Trash2 size={11} /> delete
+                      </Btn>
+                    </span>
                   </td>
                 </tr>
               ))}
               {profiles.length === 0 && (
                 <tr>
-                  <td colSpan={4} className="px-4 py-6 text-center font-mono text-[11px] text-ghost">
+                  <td colSpan={5} className="px-4 py-6 text-center font-mono text-[11px] text-ghost">
                     {loading ? "loading…" : "no fallback chains yet"}
                   </td>
                 </tr>
@@ -568,6 +784,7 @@ export default function GatewayControlPage() {
                 value={newProfile}
                 onChange={(e) => setNewProfile(e.target.value)}
                 placeholder="primary"
+                disabled={editing !== null}
                 autoComplete="off"
                 autoCorrect="off"
                 spellCheck={false}
@@ -593,9 +810,38 @@ export default function GatewayControlPage() {
               />
             </Field>
           </div>
+          <div className="min-w-[200px] flex-[1.5]">
+            <Field label="RULE NOTE" hint="what this chain is for — documentation only">
+              <input
+                className={inputCls}
+                value={newMatch}
+                onChange={(e) => setNewMatch(e.target.value)}
+                placeholder="cheap drafts for lint fixes"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
+              />
+            </Field>
+          </div>
           <Btn variant="primary" onClick={addProfile} disabled={!newProfile.trim()}>
-            <Plus size={12} /> Save chain
+            {editing ? <Save size={12} /> : <Plus size={12} />} {editing ? "Update chain" : "Save chain"}
           </Btn>
+          {editing && (
+            <Btn
+              variant="ghost"
+              onClick={() => {
+                setEditing(null);
+                setNewProfile("");
+                setNewChain("");
+                setNewMatch("");
+              }}
+            >
+              Cancel
+            </Btn>
+          )}
         </div>
       </Panel>
     </Shell>

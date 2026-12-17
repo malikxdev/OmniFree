@@ -14,6 +14,7 @@ export interface FallbackProfile {
   name: string;
   chain: ProfileHop[];
   strategy: string;
+  match: string;
   updated_at: string;
 }
 
@@ -77,6 +78,7 @@ function toApi(row: FallbackProfileRow): FallbackProfile {
     name: row.name,
     chain: Array.isArray(row.chain) ? row.chain : [],
     strategy: row.strategy || "priority",
+    match: row.match ?? "",
     updated_at: row.updatedAt.toISOString(),
   };
 }
@@ -99,7 +101,7 @@ export async function getProfile(userId: string, name: string): Promise<Fallback
 
 export async function saveProfile(
   userId: string,
-  input: { name?: unknown; chain?: unknown; strategy?: unknown },
+  input: { name?: unknown; chain?: unknown; strategy?: unknown; match?: unknown },
 ): Promise<FallbackProfile> {
   const name = normalizeProfileName(input.name);
   if (!name) throw new ProfileError("name must be 1-41 chars: lowercase letters, digits, '_' or '-'.");
@@ -108,15 +110,17 @@ export async function saveProfile(
   const count = await listProfiles(userId);
   if (!existing && count.length >= 50) throw new ProfileError("Profile limit (50) reached.");
   const strategy = typeof input.strategy === "string" && input.strategy.trim() ? input.strategy.trim().slice(0, 40) : existing?.strategy ?? "priority";
+  const match =
+    typeof input.match === "string" ? input.match.trim().slice(0, 200) : input.match === null ? "" : existing?.match ?? "";
   const now = new Date();
   await db
     .insert(fallbackProfiles)
-    .values({ userId, name, chain, strategy, updatedAt: now })
+    .values({ userId, name, chain, strategy, match: match || null, updatedAt: now })
     .onConflictDoUpdate({
       target: [fallbackProfiles.userId, fallbackProfiles.name],
-      set: { chain, strategy, updatedAt: now },
+      set: { chain, strategy, match: match || null, updatedAt: now },
     });
-  return { name, chain, strategy, updated_at: now.toISOString() };
+  return { name, chain, strategy, match, updated_at: now.toISOString() };
 }
 
 export async function deleteProfile(userId: string, name: string): Promise<boolean> {
