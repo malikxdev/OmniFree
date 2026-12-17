@@ -1,4 +1,4 @@
-import type { ProviderDef } from "./catalog";
+import type { ProviderDef } from "./providers/registry";
 
 /* Real provider I/O: model discovery + OpenAI-compatible chat calls. */
 
@@ -13,6 +13,7 @@ export function resolveBaseUrl(provider: ProviderDef, customBaseUrl?: string | n
     return ""; // Cloudflare requires an account id / custom base URL
   }
   if (isHttpUrl(custom)) return trimSlash(custom);
+  if (provider.id === "custom") return ""; // custom requires its own URL
   return trimSlash(provider.baseUrl);
 }
 
@@ -25,6 +26,39 @@ function endpoint(base: string, path: "models" | "chat/completions"): string {
     return path === "models" ? clean : `${clean.slice(0, -"/models".length)}/chat/completions`;
   }
   return `${clean}/${path}`;
+}
+
+function providerHeaders(
+  provider: ProviderDef,
+  apiKey: string,
+  opts: { accept?: string; json?: boolean } = {},
+): Record<string, string> {
+  const headers: Record<string, string> = { Accept: opts.accept ?? "application/json" };
+  if (opts.json) headers["Content-Type"] = "application/json";
+  if (!provider.keyless && apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  if (provider.extraHeaders) Object.assign(headers, provider.extraHeaders);
+  return headers;
+}
+
+function retryAfterMs(res: Response): number | undefined {
+  const raw = res.headers.get("retry-after") ?? res.headers.get("x-ratelimit-reset-requests");
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const seconds = Number(trimmed.replace(/s$/i, ""));
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 10 * 60_000);
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at) && at > Date.now()) return Math.min(at - Date.now(), 10 * 60_000);
+  // Go-style duration e.g. "1m30s" or "500ms"
+  const m = trimmed.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/i);
+  if (m && (m[1] || m[2] || m[3] || m[4])) {
+    const ms =
+      Number(m[1] ?? 0) * 3_600_000 +
+      Number(m[2] ?? 0) * 60_000 +
+      Number(m[3] ?? 0) * 1000 +
+      Number(m[4] ?? 0);
+    if (ms > 0) return Math.min(ms, 10 * 60_000);
+  }
+  return undefined;
 }
 
 /* ---------------------------- model fetching ---------------------------- */
@@ -60,10 +94,11 @@ export interface ModelDetail {
   extra?: Record<string, string | number | boolean>;
 }
 
-/** Trim, strip `models/` / leading slash and reject anything else malformed. */
+/** Trim, strip quotes / `models/` / leading slash and reject anything else malformed. */
 export function normalizeModelId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const s = raw.trim().replace(/^models\//, "").replace(/^\/+/, "");
+  let s = raw.trim().replace(/^[`'"]+|[`'"]+$/g, "").trim();
+  s = s.replace(/^\/+/, "").replace(/^models\//i, "").replace(/^\/+/, "");
   if (!s || s.length > 200 || /[\s\u0000-\u001f\u007f]/.test(s) || s.startsWith("/")) return null;
   return s;
 }
@@ -168,6 +203,97 @@ function detailFromItem(item: unknown, id: string): ModelDetail {
   return detail;
 }
 
+/** Providers differ: get a model list from any common envelope shape. */
+function extractModelList(json: unknown): unknown[] {
+  const knownKeys = ["data", "models", "result", "items", "list", "model_list", "response"];
+  const seen = new Set<unknown>();
+  const walk = (node: unknown, depth: number): unknown[] | null => {
+    if (depth > 3 || node == null || typeof node !== "object") return null;
+    if (seen.has(node)) return null;
+    seen.add(node);
+    if (Array.isArray(node)) return node;
+    const o = node as Record<string, unknown>;
+    for (const key of knownKeys) {
+      const v = o[key];
+      if (Array.isArray(v)) return v;
+      if (v && typeof v === "object") {
+        const nested = walk(v, depth + 1);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+  return walk(json, 0) ?? [];
+}
+
+function itemModelId(item: unknown): string | null {
+  if (typeof item === "string") return normalizeModelId(item);
+  if (!item || typeof item !== "object") return null;
+  const o = item as Record<string, unknown>;
+  const keys = ["id", "model", "model_id", "modelId", "model_name", "slug", "name", "value", "key"];
+  for (const key of keys) {
+    const v = o[key];
+    if (typeof v === "string") {
+      const id = normalizeModelId(v);
+      if (id) return id;
+    }
+  }
+  // Nested shape such as { model: { id: "..." } }
+  if (o.model && typeof o.model === "object") {
+    const m = o.model as Record<string, unknown>;
+    for (const key of ["id", "name", "slug"]) {
+      if (typeof m[key] === "string") {
+        const id = normalizeModelId(m[key]);
+        if (id) return id;
+      }
+    }
+  }
+  return null;
+}
+
+function nextModelsUrl(modelsUrl: string, json: unknown, pageCount: number): string | null {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  const o = json as Record<string, unknown>;
+  const links = o.links && typeof o.links === "object" ? (o.links as Record<string, unknown>) : null;
+  for (const candidate of [links?.next, o.next]) {
+    if (typeof candidate === "string" && candidate) {
+      try {
+        if (candidate.startsWith("/")) return new URL(candidate, modelsUrl).toString();
+        if (/^https?:\/\//i.test(candidate)) return candidate;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const u = new URL(modelsUrl);
+  const setParam = (key: string, value: string) => {
+    const next = new URL(modelsUrl);
+    next.searchParams.set(key, value);
+    return next.toString();
+  };
+  const pagination =
+    o.pagination && typeof o.pagination === "object" ? (o.pagination as Record<string, unknown>) : null;
+  const cursor = o.next_cursor ?? o.nextCursor ?? pagination?.next_cursor ?? pagination?.cursor;
+  if (typeof cursor === "string" && cursor && !u.searchParams.has("cursor")) return setParam("cursor", cursor);
+  const nextPage = o.next_page ?? o.nextPage ?? pagination?.next_page ?? pagination?.nextPage;
+  if ((typeof nextPage === "number" || typeof nextPage === "string") && !u.searchParams.has("page")) {
+    return setParam("page", String(nextPage));
+  }
+  const page = num(o.page ?? pagination?.page);
+  const totalPages = num(o.total_pages ?? o.totalPages ?? o.pages ?? pagination?.total_pages ?? pagination?.totalPages);
+  if (page != null && totalPages != null && page > 0 && page < totalPages && pageCount <= totalPages) {
+    return setParam("page", String(page + 1));
+  }
+  const lastId = o.last_id ?? o.lastId;
+  if ((o.has_more === true || o.hasMore === true) && typeof lastId === "string" && lastId) {
+    return setParam("after", lastId);
+  }
+  if ((o.has_more === true || o.hasMore === true) && typeof nextPage === "string") {
+    return setParam("page", nextPage);
+  }
+  return null;
+}
+
 export async function fetchProviderModels(
   provider: ProviderDef,
   apiKey: string,
@@ -181,63 +307,72 @@ export async function fetchProviderModels(
       status: 400,
       models: [],
       details: [],
-      message: "Cloudflare needs your Account ID or a custom base URL.",
+      message:
+        provider.id === "custom"
+          ? "Custom provider needs a base URL (e.g. https://host/v1)."
+          : "Cloudflare needs your Account ID or a custom base URL.",
       latencyMs: Date.now() - t0,
     };
   }
+  const modelsUrl = endpoint(base, "models");
+  const ids: string[] = [];
+  const details: ModelDetail[] = [];
+  const seen = new Set<string>();
+  const visitedPages = new Set<string>();
+  let nextUrl: string | null = modelsUrl;
+  let pages = 0;
+  let lastStatus = 200;
+
   try {
-    const res = await fetch(endpoint(base, "models"), {
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(12_000),
-      cache: "no-store",
-    });
-    const text = await res.text();
-    let json: unknown = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* non-JSON body */
-    }
-    const latencyMs = Date.now() - t0;
-    if (!res.ok) {
-      const detail = errorMessage(json) ?? text.slice(0, 180);
-      return {
-        ok: false,
-        status: res.status,
-        models: [],
-        details: [],
-        message: `HTTP ${res.status}${detail ? ` — ${detail}` : ""}`,
-        latencyMs,
-      };
-    }
-    const list = Array.isArray(json)
-      ? json
-      : Array.isArray((json as { data?: unknown[] })?.data)
-        ? (json as { data: unknown[] }).data
-        : Array.isArray((json as { models?: unknown[] })?.models)
-          ? (json as { models: unknown[] }).models
-          : [];
-    const ids: string[] = [];
-    const details: ModelDetail[] = [];
-    const seen = new Set<string>();
-    for (const item of list) {
-      const id =
-        typeof item === "string"
-          ? item
-          : (item as { id?: string; name?: string })?.id ??
-            (item as { name?: string })?.name ??
-            "";
-      const clean = normalizeModelId(id);
-      if (clean && !seen.has(clean)) {
-        seen.add(clean);
-        ids.push(clean);
-        details.push(detailFromItem(item, clean));
+    while (nextUrl && pages < 6 && !visitedPages.has(nextUrl)) {
+      visitedPages.add(nextUrl);
+      const res = await fetch(nextUrl, {
+        headers: providerHeaders(provider, apiKey),
+        signal: AbortSignal.timeout(Math.min(provider.timeoutMs ?? 15_000, 20_000)),
+        cache: "no-store",
+      });
+      lastStatus = res.status;
+      const text = await res.text();
+      let json: unknown = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        /* non-JSON body */
       }
+      if (!res.ok) {
+        if (pages === 0) {
+          const detail = errorMessage(json) ?? text.slice(0, 180);
+          return {
+            ok: false,
+            status: res.status,
+            models: [],
+            details: [],
+            message: `HTTP ${res.status}${detail ? ` — ${detail}` : ""}`,
+            latencyMs: Date.now() - t0,
+          };
+        }
+        break;
+      }
+      const list = extractModelList(json);
+      let added = 0;
+      for (const item of list) {
+        const id = itemModelId(item);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+        details.push(detailFromItem(item, id));
+        added += 1;
+      }
+      pages += 1;
+      if (!added) break;
+      nextUrl = nextModelsUrl(modelsUrl, json, pages);
     }
+
+    const latencyMs = Date.now() - t0;
     if (!ids.length) {
       return {
         ok: false,
-        status: 502,
+        status: lastStatus === 200 ? 502 : lastStatus,
         models: [],
         details: [],
         message: "Provider returned an empty model list.",
@@ -249,7 +384,7 @@ export async function fetchProviderModels(
       status: 200,
       models: ids,
       details,
-      message: `Fetched ${ids.length} models in ${latencyMs}ms`,
+      message: `Fetched ${ids.length} models${pages > 1 ? ` across ${pages} pages` : ""} in ${latencyMs}ms`,
       latencyMs,
     };
   } catch (e) {
@@ -264,8 +399,51 @@ export async function fetchProviderModels(
   }
 }
 
+/** Optional key-only probe that prefers a provider's cheap validateUrl when present. */
+export async function validateProviderKey(
+  provider: ProviderDef,
+  apiKey: string,
+  customBaseUrl?: string | null,
+): Promise<{ ok: boolean; status: number; message: string; latencyMs: number }> {
+  const models = await fetchProviderModels(provider, apiKey, customBaseUrl);
+  if (models.ok) return { ok: true, status: 200, message: models.message, latencyMs: models.latencyMs };
+  if (!provider.validateUrl) {
+    return { ok: false, status: models.status, message: models.message, latencyMs: models.latencyMs };
+  }
+  const t0 = Date.now();
+  try {
+    const res = await fetch(provider.validateUrl, {
+      headers: providerHeaders(provider, apiKey),
+      signal: AbortSignal.timeout(12_000),
+      cache: "no-store",
+    });
+    if (res.ok) {
+      return {
+        ok: true,
+        status: 200,
+        message: `Key accepted by validate endpoint (HTTP ${res.status})`,
+        latencyMs: Date.now() - t0,
+      };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      message: `HTTP ${res.status}`,
+      latencyMs: Date.now() - t0,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 0,
+      message: e instanceof Error ? e.message : "Could not reach provider.",
+      latencyMs: Date.now() - t0,
+    };
+  }
+}
+
 const modelCache = new Map<string, { at: number; result: FetchModelsResult }>();
-const MODEL_CACHE_TTL = 5 * 60_000;
+const MODEL_CACHE_TTL = 3 * 60_000;
+const MODEL_CACHE_MAX = 256;
 
 export async function fetchProviderModelsCached(
   cacheKey: string,
@@ -276,7 +454,13 @@ export async function fetchProviderModelsCached(
   const hit = modelCache.get(cacheKey);
   if (hit && Date.now() - hit.at < MODEL_CACHE_TTL) return hit.result;
   const result = await fetchProviderModels(provider, apiKey, customBaseUrl);
-  if (result.ok) modelCache.set(cacheKey, { at: Date.now(), result });
+  if (result.ok) {
+    if (modelCache.size >= MODEL_CACHE_MAX) {
+      const oldest = modelCache.keys().next().value;
+      if (oldest !== undefined) modelCache.delete(oldest);
+    }
+    modelCache.set(cacheKey, { at: Date.now(), result });
+  }
   return result;
 }
 
@@ -428,6 +612,13 @@ export async function fetchProviderAccount(
         "Freepi's inference API does not expose plan/usage endpoints. Its daily allowance is shown by /usage in the Freepi CLI.",
     };
   }
+  if (provider.validateUrl) {
+    return {
+      ok: false,
+      source: provider.id,
+      message: `Account/usage lookup is not standardized for ${provider.name}; key verification uses ${provider.validateUrl}.`,
+    };
+  }
   return {
     ok: false,
     source: host || provider.id,
@@ -464,20 +655,37 @@ export interface UpstreamCallInput {
   timeoutMs?: number;
 }
 
-export type UpstreamCallResult =
-  | {
-      ok: true;
-      content: string;
-      promptTokens: number;
-      completionTokens: number;
-      latencyMs: number;
-    }
-  | {
-      ok: false;
-      status: number;
-      kind: UpstreamFailureKind;
-      message: string;
-    };
+export interface UpstreamFailure {
+  ok: false;
+  status: number;
+  kind: UpstreamFailureKind;
+  message: string;
+  retryAfterMs?: number;
+}
+
+export interface UpstreamJsonSuccess {
+  ok: true;
+  content: string;
+  promptTokens: number;
+  completionTokens: number;
+  latencyMs: number;
+  finishReason?: string;
+  toolCalls?: unknown[];
+  /** Full upstream JSON so protocol translators can preserve tool calls. */
+  raw?: Record<string, unknown>;
+}
+
+export interface UpstreamStreamSuccess {
+  ok: true;
+  mode: "stream" | "json";
+  stream?: ReadableStream<Uint8Array>;
+  json?: Record<string, unknown>;
+  status: number;
+  latencyMs: number;
+}
+
+export type UpstreamCallResult = UpstreamJsonSuccess | UpstreamFailure;
+export type UpstreamStreamResult = UpstreamStreamSuccess | UpstreamFailure;
 
 function errorMessage(json: unknown): string | null {
   if (!json || typeof json !== "object") return null;
@@ -493,16 +701,18 @@ function errorMessage(json: unknown): string | null {
   return null;
 }
 
-function failStatus(status: number, message: string): UpstreamCallResult {
+function failStatus(status: number, message: string, retryAfter?: number): UpstreamFailure {
   let kind: UpstreamFailureKind = "client";
   const lower = message.toLowerCase();
   if (status === 402) kind = "rate_limit";
-  else if (status === 429 || /rate.?limit|quota|too many requests|exceeded|insufficient.*balance|wallet balance/i.test(lower)) kind = "rate_limit";
+  else if (status === 429 || /rate.?limit|quota|too many requests|exceeded|insufficient.*balance|wallet balance/i.test(lower))
+    kind = "rate_limit";
   else if (status === 401 || status === 403) kind = "auth";
   else if (status >= 500) kind = "server";
   else if (status === 0) kind = "network";
-  else if (status === 400 && /not found|does not exist|unsupported model|invalid model|only .* supported/i.test(lower)) kind = "client";
-  return { ok: false, status, kind, message };
+  else if (status === 400 && /not found|does not exist|unsupported model|invalid model|only .* supported/i.test(lower))
+    kind = "client";
+  return { ok: false, status, kind, message, retryAfterMs: retryAfter };
 }
 
 function extractText(content: unknown): string {
@@ -523,6 +733,68 @@ function extractText(content: unknown): string {
   return "";
 }
 
+function buildChatBody(input: UpstreamCallInput, stream: boolean): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...input.payload, model: input.model, stream };
+  if (input.provider.forceSingleToolCall && Array.isArray(body.tools) && body.tools.length) {
+    body.parallel_tool_calls = false;
+  }
+  return body;
+}
+
+function chatRequest(input: UpstreamCallInput, stream: boolean, timeoutMs: number): Promise<Response> {
+  const base = resolveBaseUrl(input.provider, input.customBaseUrl);
+  return fetch(endpoint(base, "chat/completions"), {
+    method: "POST",
+    headers: providerHeaders(input.provider, input.apiKey, { json: true }),
+    body: JSON.stringify(buildChatBody(input, stream)),
+    signal: AbortSignal.timeout(timeoutMs),
+    cache: "no-store",
+  });
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readChatJson(json: Record<string, unknown>): UpstreamJsonSuccess | UpstreamFailure {
+  const choices = Array.isArray(json.choices) ? (json.choices as Array<Record<string, unknown>>) : [];
+  const first = choices[0];
+  const message = (first?.message ?? {}) as Record<string, unknown>;
+  let content = extractText(message.content);
+  if (!content && Array.isArray(first?.content)) content = extractText(first.content);
+  if (!content && typeof first?.text === "string") content = first.text;
+  // Some reasoning models return only reasoning_content when max_tokens is tiny.
+  if (!content && typeof message.reasoning_content === "string") content = message.reasoning_content;
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : undefined;
+  if (!content && toolCalls?.length) {
+    // Keep tool-call-only replies visible instead of returning an empty message.
+    content = JSON.stringify(toolCalls);
+  }
+  if (!content) {
+    return { ok: false, status: 502, kind: "server", message: "Provider returned an empty assistant message." };
+  }
+  const usage = (json.usage ?? {}) as Record<string, unknown>;
+  const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0;
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
+  return {
+    ok: true,
+    content,
+    promptTokens,
+    completionTokens,
+    latencyMs: 0,
+    finishReason: typeof first?.finish_reason === "string" ? first.finish_reason : undefined,
+    toolCalls,
+    raw: json,
+  };
+}
+
 export async function callProviderChat(input: UpstreamCallInput): Promise<UpstreamCallResult> {
   const base = resolveBaseUrl(input.provider, input.customBaseUrl);
   if (!base) {
@@ -530,60 +802,77 @@ export async function callProviderChat(input: UpstreamCallInput): Promise<Upstre
       ok: false,
       status: 400,
       kind: "config",
-      message: "Cloudflare key needs an Account ID / custom base URL.",
+      message:
+        input.provider.id === "custom"
+          ? "Custom provider needs a base URL."
+          : "Cloudflare key needs an Account ID / custom base URL.",
     };
   }
   const started = Date.now();
   try {
-    const res = await fetch(endpoint(base, "chat/completions"), {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${input.apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({ ...input.payload, model: input.model, stream: false }),
-      signal: AbortSignal.timeout(input.timeoutMs ?? 45_000),
-      cache: "no-store",
-    });
+    const res = await chatRequest(input, false, input.timeoutMs ?? input.provider.timeoutMs ?? 45_000);
     const text = await res.text();
-    let json: unknown = null;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* some proxies return plain text */
-    }
+    const json = parseJsonObject(text);
     if (!res.ok) {
       const detail = errorMessage(json) ?? text.slice(0, 300) ?? `HTTP ${res.status}`;
-      return failStatus(res.status, detail || `HTTP ${res.status}`);
+      return failStatus(res.status, detail || `HTTP ${res.status}`, retryAfterMs(res));
     }
-    if (!json || typeof json !== "object") {
+    if (!json) {
       return { ok: false, status: 502, kind: "server", message: "Provider returned invalid JSON." };
     }
-    const j = json as Record<string, unknown>;
-    const choices = Array.isArray(j.choices) ? (j.choices as Array<Record<string, unknown>>) : [];
-    const first = choices[0];
-    const message = (first?.message ?? {}) as Record<string, unknown>;
-    let content = extractText(message.content);
-    if (!content && Array.isArray(first?.content)) content = extractText(first.content);
-    if (!content && typeof first?.text === "string") content = first.text;
-    // Some reasoning models return only reasoning_content when max_tokens is tiny.
-    if (!content && typeof message.reasoning_content === "string") content = message.reasoning_content;
-    if (!content && Array.isArray(message.tool_calls) && message.tool_calls.length) {
-      // Keep tool-call-only replies visible instead of returning an empty message.
-      content = JSON.stringify(message.tool_calls);
+    const parsed = readChatJson(json);
+    if (!parsed.ok) return parsed;
+    return { ...parsed, latencyMs: Date.now() - started };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Provider request failed.";
+    return { ok: false, status: 0, kind: "network", message: `Upstream unreachable: ${msg}` };
+  }
+}
+
+/**
+ * Open an upstream streaming completion. The call only resolves after the HTTP
+ * status is known, so the gateway can still fail over before any bytes reach
+ * the client. JSON-only upstreams are surfaced as mode:"json" for synthesis.
+ */
+export async function callProviderChatStream(input: UpstreamCallInput): Promise<UpstreamStreamResult> {
+  const base = resolveBaseUrl(input.provider, input.customBaseUrl);
+  if (!base) {
+    return {
+      ok: false,
+      status: 400,
+      kind: "config",
+      message:
+        input.provider.id === "custom"
+          ? "Custom provider needs a base URL."
+          : "Cloudflare key needs an Account ID / custom base URL.",
+    };
+  }
+  const started = Date.now();
+  try {
+    const res = await chatRequest(input, true, input.timeoutMs ?? input.provider.timeoutMs ?? 45_000);
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      const json = parseJsonObject(text);
+      const detail = errorMessage(json) ?? text.slice(0, 300) ?? `HTTP ${res.status}`;
+      return failStatus(res.status, detail || `HTTP ${res.status}`, retryAfterMs(res));
     }
-    if (!content) {
-      return { ok: false, status: 502, kind: "server", message: "Provider returned an empty assistant message." };
+    if (contentType.includes("text/event-stream") && res.body) {
+      return { ok: true, mode: "stream", stream: res.body, status: res.status, latencyMs: Date.now() - started };
     }
-    const usage = (j.usage ?? {}) as Record<string, unknown>;
-    const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0;
-    const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
+    // Some providers ignore stream:true and return a normal JSON completion.
+    const text = await res.text();
+    const json = parseJsonObject(text);
+    if (!json) {
+      return { ok: false, status: 502, kind: "server", message: "Provider returned invalid JSON." };
+    }
+    const parsed = readChatJson(json);
+    if (!parsed.ok) return parsed;
     return {
       ok: true,
-      content,
-      promptTokens,
-      completionTokens,
+      mode: "json",
+      json,
+      status: res.status,
       latencyMs: Date.now() - started,
     };
   } catch (e) {
@@ -591,3 +880,5 @@ export async function callProviderChat(input: UpstreamCallInput): Promise<Upstre
     return { ok: false, status: 0, kind: "network", message: `Upstream unreachable: ${msg}` };
   }
 }
+
+export { extractText, errorMessage, retryAfterMs };

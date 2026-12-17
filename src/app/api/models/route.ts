@@ -51,7 +51,7 @@ async function liveModelsFor(
   if (!provider) return { ok: false, models: [], details: [], message: `Unknown provider "${providerId}".`, latencyMs: 0 };
   if (!needFetch) return { ok: true, models: [], details: [], message: "", latencyMs: 0 };
   const apiKey = decrypt(key.encryptedApiKey);
-  if (!apiKey) return { ok: false, models: [], details: [], message: "Stored API key could not be decrypted.", latencyMs: 0 };
+  if (!apiKey && !provider.keyless) return { ok: false, models: [], details: [], message: "Stored API key could not be decrypted.", latencyMs: 0 };
   const res = await fetchProviderModelsCached(`${userId}:${provider.id}:${key.id}`, provider, apiKey, key.customBaseUrl);
   return {
     ok: res.ok,

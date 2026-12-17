@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Bar, Btn, CopyBtn, Field, inputCls, Led, Panel, Pill, Silk, type Tone } from "@/components/ui";
 import { fmtCompact, timeAgo } from "@/lib/format";
@@ -24,7 +24,16 @@ interface KeyRow {
 }
 
 interface Group {
-  provider: { id: string; name: string; short: string; baseUrl: string; keyPlaceholder: string };
+  provider: {
+    id: string;
+    name: string;
+    short: string;
+    baseUrl: string;
+    keyPlaceholder: string;
+    timeoutMs?: number;
+    keyless?: boolean;
+    freeTier?: string;
+  };
   keys: KeyRow[];
 }
 
@@ -57,10 +66,13 @@ export default function KeysPage() {
   const [allProviders, setAllProviders] = useState<ProviderInfo[]>([]);
   const [totals, setTotals] = useState({ keys: 0, healthy: 0, providers: 0 });
   const [modal, setModal] = useState(false);
-  const [providerId, setProviderId] = useState("google");
+  const [mode, setMode] = useState<"builtin" | "custom">("builtin");
+  const [providerId, setProviderId] = useState("groq");
+  const [providerQuery, setProviderQuery] = useState("");
   const [label, setLabel] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  const [customModels, setCustomModels] = useState("");
   const [verify, setVerify] = useState<{ busy: boolean; ok?: boolean; msg?: string; models?: Array<{ id: string }> }>({ busy: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,24 +126,91 @@ export default function KeysPage() {
     load();
   };
 
+  const selectedProvider = allProviders.find((p) => p.id === providerId);
+
+  const filteredProviders = useMemo(() => {
+    const q = providerQuery.trim().toLowerCase();
+    const list = allProviders.filter((p) => p.id !== "custom");
+    if (!q) return list;
+    return list.filter(
+      (p) =>
+        p.id.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        p.short.toLowerCase().includes(q) ||
+        (p.freeTier ?? "").toLowerCase().includes(q),
+    );
+  }, [allProviders, providerQuery]);
+
+  const openAdd = (presetProviderId?: string) => {
+    setMode("builtin");
+    setProviderId(presetProviderId && presetProviderId !== "custom" ? presetProviderId : "groq");
+    setProviderQuery("");
+    setLabel("");
+    setApiKey("");
+    setBaseUrl("");
+    setCustomModels("");
+    setVerify({ busy: false });
+    setError(null);
+    setModal(true);
+  };
+
+  const openCustom = () => {
+    setMode("custom");
+    setProviderId("custom");
+    setProviderQuery("");
+    setLabel("");
+    setApiKey("");
+    setBaseUrl("");
+    setCustomModels("");
+    setVerify({ busy: false });
+    setError(null);
+    setModal(true);
+  };
+
+  const parsedCustomModels = () =>
+    customModels
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const runVerify = async () => {
     setVerify({ busy: true });
     const r = await fetch("/api/keys", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "verify", providerId, apiKey, customBaseUrl: baseUrl || undefined }),
+      body: JSON.stringify({
+        action: "verify",
+        providerId: mode === "custom" ? "custom" : providerId,
+        apiKey,
+        customBaseUrl: mode === "custom" ? baseUrl : undefined,
+      }),
     });
     const d = await r.json();
-    setVerify({ busy: false, ok: d.ok, msg: d.message, models: d.models });
+    setVerify({ busy: false, ok: d.ok, msg: d.message ?? d.error, models: d.models });
   };
 
   const save = async () => {
     setSaving(true);
     setError(null);
+    const payload =
+      mode === "custom"
+        ? {
+            action: "create",
+            providerId: "custom",
+            label: label.trim() || "Custom",
+            apiKey,
+            customBaseUrl: baseUrl,
+            models: parsedCustomModels(),
+          }
+        : {
+            action: "create",
+            providerId,
+            apiKey,
+          };
     const r = await fetch("/api/keys", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "create", providerId, label, apiKey, customBaseUrl: baseUrl || undefined }),
+      body: JSON.stringify(payload),
     });
     const d = await r.json();
     setSaving(false);
@@ -143,10 +222,16 @@ export default function KeysPage() {
     setLabel("");
     setApiKey("");
     setBaseUrl("");
+    setCustomModels("");
     setVerify({ busy: false });
     load();
     loadAccounts();
   };
+
+  const canSave =
+    mode === "custom"
+      ? /^https?:\/\//i.test(baseUrl.trim()) && (label.trim().length > 0 || true)
+      : Boolean(selectedProvider) && (Boolean(apiKey.trim()) || Boolean(selectedProvider?.keyless));
 
   const bulk = async (body: Record<string, unknown>) => {
     const ids = grouped.flatMap((g) => g.keys.map((k) => k.id));
@@ -171,8 +256,11 @@ export default function KeysPage() {
             <Btn onClick={() => bulk({ resetCooldown: true })}>
               <RefreshCw size={12} /> Reset cooldowns
             </Btn>
-            <Btn variant="primary" onClick={() => setModal(true)}>
+            <Btn variant="primary" onClick={() => openAdd()}>
               <Plus size={12} /> Add key
+            </Btn>
+            <Btn onClick={openCustom}>
+              <Plus size={12} /> Custom
             </Btn>
           </div>
         }
@@ -221,10 +309,7 @@ export default function KeysPage() {
                   </button>
                   <Btn
                     className="h-6 px-2"
-                    onClick={() => {
-                      setProviderId(g.provider.id);
-                      setModal(true);
-                    }}
+                    onClick={() => openAdd(g.provider.id)}
                   >
                     <Plus size={11} /> add
                   </Btn>
@@ -385,10 +470,7 @@ export default function KeysPage() {
               {emptyProviders.map((g) => (
                 <button
                   key={g.id}
-                  onClick={() => {
-                    setProviderId(g.id);
-                    setModal(true);
-                  }}
+                  onClick={() => openAdd(g.id)}
                   className="flex items-center gap-2 border border-hair px-3 py-2 font-mono text-[11px] text-dim transition-colors hover:border-led/50 hover:text-led"
                 >
                   <span className="text-[10px] tracking-[0.14em] text-ghost">{g.short}</span>
@@ -411,64 +493,149 @@ export default function KeysPage() {
         <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/75 p-4 pt-[10vh]">
           <div className="panel-face relative w-full max-w-lg border border-hair2">
             <header className="flex items-center justify-between border-b border-hair px-4 py-3">
-              <Silk>ADD PROVIDER KEY</Silk>
+              <Silk>{mode === "custom" ? "ADD CUSTOM PROVIDER" : "ADD PROVIDER KEY"}</Silk>
               <button onClick={() => setModal(false)} className="text-ghost hover:text-ink">
                 <X size={15} />
               </button>
             </header>
 
-            <div className="flex flex-col gap-4 p-4">
-              <Field label="PROVIDER">
-                <select
-                  value={providerId}
-                  onChange={(e) => {
-                    setProviderId(e.target.value);
-                    setVerify({ busy: false });
-                  }}
-                  className={inputCls}
-                >
-                  {(allProviders.length ? allProviders : grouped.map((g) => g.provider)).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+            <form autoComplete="off" onSubmit={(e) => e.preventDefault()} className="flex flex-col gap-4 p-4">
+              {mode === "custom" ? (
+                <>
+                  <Field label="LABEL" hint="unique name for this provider key">
+                    <input
+                      className={inputCls}
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                      placeholder="My custom endpoint"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                    />
+                  </Field>
+                  <Field label="BASE URL" hint="OpenAI-compatible endpoint, e.g. https://host/v1">
+                    <input
+                      className={inputCls}
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      placeholder="https://my-vllm.example.com/v1"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                    />
+                  </Field>
+                  <Field label="API KEY" hint="optional — leave blank if your endpoint is open">
+                    <input
+                      className={inputCls}
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder="any key (or blank if open)"
+                      autoComplete="new-password"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                    />
+                  </Field>
+                  <Field label="MODELS" hint="optional comma or newline separated model ids; blank = all live models from /models">
+                    <textarea
+                      className={`${inputCls} h-20 resize-none py-2`}
+                      value={customModels}
+                      onChange={(e) => setCustomModels(e.target.value)}
+                      placeholder="deepseek-v4.1-flash, qwen4-35b-a3b-free"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                    />
+                  </Field>
+                </>
+              ) : (
+                <>
+                  <Field label="SEARCH PROVIDERS" hint="type to filter the built-in registry">
+                    <div className="relative">
+                      <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ghost">
+                        <Search size={13} />
+                      </span>
+                      <input
+                        className={`${inputCls} pl-9`}
+                        value={providerQuery}
+                        onChange={(e) => setProviderQuery(e.target.value)}
+                        placeholder="search providers…"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
+                      />
+                    </div>
+                  </Field>
 
-              <Field label="KEY LABEL" hint="e.g. &quot;Personal Gmail Key 2&quot; — must be unique per provider">
-                <input
-                  className={inputCls}
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  placeholder="Personal Gmail Key 2"
-                />
-              </Field>
+                  <div className="grid max-h-52 gap-1.5 overflow-y-auto border border-hair bg-well p-2 sm:grid-cols-2">
+                    {filteredProviders.map((p) => {
+                      const active = p.id === providerId;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setProviderId(p.id);
+                            setVerify({ busy: false });
+                          }}
+                          className={`flex items-center gap-2 border px-2.5 py-2 text-left font-mono text-[11px] transition-colors ${
+                            active
+                              ? "border-led/50 bg-led/10 text-ink"
+                              : "border-hair text-dim hover:border-hair2 hover:text-ink"
+                          }`}
+                        >
+                          <span className="text-[10px] tracking-[0.14em] text-ghost">{p.short}</span>
+                          <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                        </button>
+                      );
+                    })}
+                    {filteredProviders.length === 0 && (
+                      <p className="col-span-full px-1 py-2 font-mono text-[11px] text-ghost">
+                        no built-in providers match “{providerQuery}”. use the Custom button for any other endpoint.
+                      </p>
+                    )}
+                  </div>
 
-              <Field
-                label="API KEY"
-                hint={`stored AES-256-GCM encrypted · only the last 4 characters are kept in plaintext`}
-              >
-                <input
-                  className={inputCls}
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={
-                    (allProviders.length ? allProviders : grouped.map((g) => g.provider)).find(
-                      (p) => p.id === providerId,
-                    )?.keyPlaceholder ?? "…"
-                  }
-                />
-              </Field>
+                  {selectedProvider && (
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-ghost">
+                      <span className="text-ink">{selectedProvider.name}</span>
+                      <span>{selectedProvider.baseUrl}</span>
+                      {selectedProvider.freeTier && <Pill tone="green">{selectedProvider.freeTier}</Pill>}
+                    </div>
+                  )}
 
-              <Field label="CUSTOM BASE URL / ACCOUNT ID" hint="optional — Cloudflare account ID, self-hosted vLLM, Ollama">
-                <input
-                  className={inputCls}
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="https://my-vllm.example.com/v1"
-                />
-              </Field>
+                  <Field
+                    label="API KEY"
+                    hint="stored AES-256-GCM encrypted · only the last 4 characters are kept in plaintext"
+                  >
+                    <input
+                      name={`omni-key-${providerId}`}
+                      className={inputCls}
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder={selectedProvider?.keyPlaceholder ?? "…"}
+                      autoComplete="new-password"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                    />
+                  </Field>
+                </>
+              )}
 
               {verify.msg && (
                 <div
@@ -499,14 +666,22 @@ export default function KeysPage() {
               {error && <p className="font-mono text-[11px] text-fault">{error}</p>}
 
               <div className="flex flex-wrap justify-end gap-2 border-t border-hair pt-3">
-                <Btn onClick={runVerify} disabled={verify.busy || !apiKey}>
+                <Btn
+                  onClick={runVerify}
+                  disabled={
+                    verify.busy ||
+                    (mode === "custom"
+                      ? !/^https?:\/\//i.test(baseUrl.trim())
+                      : !apiKey.trim() && !selectedProvider?.keyless)
+                  }
+                >
                   {verify.busy ? "testing…" : "Verify & Test Live"}
                 </Btn>
-                <Btn variant="primary" onClick={save} disabled={saving || !label || !apiKey}>
+                <Btn variant="primary" onClick={save} disabled={saving || !canSave}>
                   {saving ? "saving…" : "Save to pool"}
                 </Btn>
               </div>
-            </div>
+            </form>
           </div>
         </div>
       )}

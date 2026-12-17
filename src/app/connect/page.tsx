@@ -252,6 +252,12 @@ for await (const chunk of stream) {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Claude Code CLI"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
               />
             </Field>
           </div>

@@ -295,6 +295,10 @@ export default function PlaygroundPage() {
                   value={gwKey || ""}
                   readOnly
                   placeholder="sk-omni-… (create one in Connect)"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
                 />
               </Field>
             </div>
@@ -305,6 +309,12 @@ export default function PlaygroundPage() {
                   className={`${inputCls} h-20 resize-none py-2`}
                   value={system}
                   onChange={(e) => setSystem(e.target.value)}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
                 />
               </Field>
             </div>
@@ -419,6 +429,12 @@ export default function PlaygroundPage() {
                 className={`${inputCls} h-11 min-w-0 flex-1 resize-none py-2.5`}
                 placeholder="Ask something… (⌘↵ to send)"
                 value={input}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send();

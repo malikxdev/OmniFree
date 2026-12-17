@@ -6,10 +6,24 @@ import { getSessionUser, unauthorized } from "@/lib/auth";
 import { effectiveStatus, repairProviderKeys } from "@/lib/gateway";
 import { encrypt, keyHint } from "@/lib/vault";
 import { PROVIDERS, providerById } from "@/lib/catalog";
-import { fetchProviderModels } from "@/lib/provider-api";
+import { fetchProviderModels, normalizeModelId, validateProviderKey } from "@/lib/provider-api";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+function providerMeta(p: (typeof PROVIDERS)[number]) {
+  return {
+    id: p.id,
+    name: p.name,
+    short: p.short,
+    baseUrl: p.baseUrl,
+    keyPlaceholder: p.keyPlaceholder,
+    timeoutMs: p.timeoutMs ?? 45_000,
+    keyless: Boolean(p.keyless),
+    freeTier: p.freeTier ?? "",
+    extraHeaders: p.extraHeaders,
+  };
+}
 
 export async function GET() {
   const user = await getSessionUser();
@@ -18,7 +32,7 @@ export async function GET() {
   const rows = await repairProviderKeys(user.id);
 
   const grouped = PROVIDERS.map((p) => ({
-    provider: { id: p.id, name: p.name, short: p.short, baseUrl: p.baseUrl, keyPlaceholder: p.keyPlaceholder },
+    provider: providerMeta(p),
     keys: rows
       .filter((k) => k.providerId === p.id)
       .sort((a, b) => a.priority - b.priority)
@@ -44,13 +58,7 @@ export async function GET() {
 
   return Response.json({
     grouped,
-    allProviders: PROVIDERS.map((p) => ({
-      id: p.id,
-      name: p.name,
-      short: p.short,
-      baseUrl: p.baseUrl,
-      keyPlaceholder: p.keyPlaceholder,
-    })),
+    allProviders: PROVIDERS.map(providerMeta),
     totals: {
       keys: rows.length,
       healthy: rows.filter((k) => effectiveStatus(k) === "healthy").length,
@@ -66,6 +74,7 @@ interface KeyBody {
   label?: string;
   apiKey?: string;
   customBaseUrl?: string;
+  models?: string[] | null;
   priority?: number;
   isActive?: boolean;
   resetCooldown?: boolean;
@@ -78,15 +87,28 @@ export async function POST(req: Request) {
 
   const body = (await req.json().catch(() => ({}))) as KeyBody;
 
-  /* ---- Verify & Test Live: real 1-token probe, latency + model list ---- */
+  /* ---- Verify & Test Live: real live model discovery, no token spend ---- */
   if (body.action === "verify") {
     const provider = providerById(body.providerId ?? "");
     if (!provider) return Response.json({ error: "Unknown provider" }, { status: 400 });
-    if (!body.apiKey || body.apiKey.trim().length < 6) {
-      return Response.json({ ok: false, error: "Key looks too short to be valid." }, { status: 400 });
+    const apiKey = (body.apiKey ?? "").trim();
+    if (!apiKey && !provider.keyless && provider.id !== "custom") {
+      return Response.json({ ok: false, error: "API key is required for this provider." }, { status: 400 });
     }
-    const res = await fetchProviderModels(provider, body.apiKey.trim(), body.customBaseUrl || undefined);
+    if (provider.id === "custom" && !/^https?:\/\//i.test((body.customBaseUrl ?? "").trim())) {
+      return Response.json({ ok: false, error: "Custom provider needs an http(s) base URL." }, { status: 400 });
+    }
+    const res = await fetchProviderModels(provider, apiKey, body.customBaseUrl || undefined);
     if (!res.ok) {
+      const probe = provider.validateUrl ? await validateProviderKey(provider, apiKey, body.customBaseUrl) : null;
+      if (probe?.ok) {
+        return Response.json({
+          ok: true,
+          latencyMs: probe.latencyMs,
+          message: `${probe.message} · ${provider.name} key accepted (model list unavailable: ${res.message})`,
+          models: [],
+        });
+      }
       return Response.json({
         ok: false,
         latencyMs: res.latencyMs,
@@ -141,25 +163,58 @@ export async function POST(req: Request) {
   }
 
   /* ---- create ---- */
-  if (!body.providerId || !body.label || !body.apiKey) {
-    return Response.json({ error: "providerId, label and apiKey are required" }, { status: 400 });
+  if (!body.providerId) {
+    return Response.json({ error: "providerId is required" }, { status: 400 });
   }
   const provider = providerById(body.providerId);
   if (!provider) return Response.json({ error: "Unknown provider" }, { status: 400 });
 
-  const dup = await db
+  const apiKey = (body.apiKey ?? "").trim();
+  const keyOptional = Boolean(provider.keyless) || provider.id === "custom";
+  if (!apiKey && !keyOptional) {
+    return Response.json({ error: `${provider.name} needs an API key.` }, { status: 400 });
+  }
+  const baseUrl = body.customBaseUrl?.trim() || "";
+  if (provider.id === "custom" && !/^https?:\/\//i.test(baseUrl)) {
+    return Response.json({ error: "Custom provider needs an http(s) base URL." }, { status: 400 });
+  }
+
+  let enabledModels: string[] | null = null;
+  if (body.models != null) {
+    if (!Array.isArray(body.models)) {
+      return Response.json({ error: "models must be an array of model ids." }, { status: 400 });
+    }
+    const clean: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of body.models) {
+      const id = normalizeModelId(raw);
+      if (!id) {
+        return Response.json(
+          { error: `Invalid model id "${String(raw).slice(0, 60)}". Use exact ids without spaces or leading slash.` },
+          { status: 400 },
+        );
+      }
+      if (seen.has(id)) continue;
+      seen.add(id);
+      clean.push(id);
+    }
+    enabledModels = clean;
+  }
+
+  // Built-in providers only need the key: auto-generate a unique label when none is given.
+  const existing = await db
     .select()
     .from(providerKeys)
-    .where(
-      and(
-        eq(providerKeys.userId, user.id),
-        eq(providerKeys.providerId, body.providerId),
-        eq(providerKeys.label, body.label),
-      ),
-    );
-  if (dup.length) {
+    .where(and(eq(providerKeys.userId, user.id), eq(providerKeys.providerId, provider.id)));
+  let label = (body.label ?? "").trim();
+  if (!label) {
+    const base = provider.id === "custom" ? "Custom" : provider.name;
+    label = base;
+    let n = 2;
+    while (existing.some((k) => k.label === label)) label = `${base} ${n++}`;
+  } else if (existing.some((k) => k.label === label)) {
     return Response.json(
-      { error: `A key labelled "${body.label}" already exists for ${provider.name}.` },
+      { error: `A key labelled "${label}" already exists for ${provider.name}.` },
       { status: 409 },
     );
   }
@@ -169,11 +224,12 @@ export async function POST(req: Request) {
     .values({
       id: randomUUID(),
       userId: user.id,
-      providerId: body.providerId,
-      label: body.label,
-      encryptedApiKey: encrypt(body.apiKey),
-      keyHint: keyHint(body.apiKey),
-      customBaseUrl: body.customBaseUrl?.trim() || null,
+      providerId: provider.id,
+      label,
+      encryptedApiKey: encrypt(apiKey),
+      keyHint: apiKey ? keyHint(apiKey) : provider.keyless ? "keyless" : "no key",
+      customBaseUrl: baseUrl || null,
+      enabledModels,
       priority: body.priority ?? 1,
       status: "healthy",
       isActive: true,
@@ -181,5 +237,8 @@ export async function POST(req: Request) {
     })
     .returning();
 
-  return Response.json({ ok: true, row: { id: row[0].id, keyHint: row[0].keyHint } }, { status: 201 });
+  return Response.json(
+    { ok: true, row: { id: row[0].id, keyHint: row[0].keyHint, label: row[0].label } },
+    { status: 201 },
+  );
 }

@@ -307,6 +307,12 @@ export default function ModelsPage() {
             placeholder="search model, description, API, provider or key label…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-form-type="other"
           />
         </div>
         <Btn
@@ -399,6 +405,12 @@ export default function ModelsPage() {
                           className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
                           placeholder="custom model id (e.g. mimo-v2.6-flash:sale)"
                           value={newModel[api.id] ?? ""}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          data-lpignore="true"
+                          data-1p-ignore="true"
+                          data-form-type="other"
                           onChange={(e) => setNewModel((prev) => ({ ...prev, [api.id]: e.target.value }))}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") void addCustomModel(api);
@@ -563,6 +575,12 @@ export default function ModelsPage() {
                           className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
                           placeholder="model id not listed above (e.g. mimo-v2.6-flash:sale)"
                           value={newModel[api.id] ?? ""}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          data-lpignore="true"
+                          data-1p-ignore="true"
+                          data-form-type="other"
                           onChange={(e) => setNewModel((prev) => ({ ...prev, [api.id]: e.target.value }))}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") void addCustomModel(api);
