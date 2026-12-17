@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { providerKeys } from "@/db/schema";
 import { decrypt } from "@/lib/vault";
-import { authenticate } from "@/lib/gateway";
+import { authenticate, sanitizeEnabledModels } from "@/lib/gateway";
 import { fetchProviderModelsCached } from "@/lib/provider-api";
 import { providerById } from "@/lib/catalog";
 
@@ -30,7 +30,7 @@ export async function GET(req: Request) {
         if (!provider) return;
         let models: string[];
         if (k.enabledModels != null) {
-          models = k.enabledModels;
+          models = sanitizeEnabledModels(k.enabledModels).next ?? [];
         } else {
           const apiKey = decrypt(k.encryptedApiKey);
           if (!apiKey) return;

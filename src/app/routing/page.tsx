@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Save, Trash2 } from "lucide-react";
+import { Save } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Btn, Field, inputCls, Led, Panel, Pill, Silk } from "@/components/ui";
 
@@ -46,8 +46,9 @@ export default function RoutingPage() {
   const uniqueModels = useMemo(() => {
     const map = new Map<string, { id: string; providers: string[] }>();
     for (const m of models) {
+      if (!m.selected) continue;
       const entry = map.get(m.id) ?? { id: m.id, providers: [] };
-      entry.providers.push(m.providerName);
+      if (!entry.providers.includes(m.providerName)) entry.providers.push(m.providerName);
       map.set(m.id, entry);
     }
     return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -79,18 +80,6 @@ export default function RoutingPage() {
     }
   };
 
-  const clear = async () => {
-    setSaving(true);
-    setError(null);
-    try {
-      await fetch("/api/routing", { method: "DELETE" });
-      setSavedDefault(null);
-      setDefaultModel("");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const providersFor = (id: string) => uniqueModels.find((m) => m.id === id)?.providers.join(", ") ?? "";
 
   return (
@@ -101,11 +90,6 @@ export default function RoutingPage() {
         desc="Pick one default model for your gateway. Requests with model 'default' (or no model) use it automatically."
         right={
           <div className="flex gap-2">
-            {savedDefault && (
-              <Btn onClick={clear} disabled={saving}>
-                <Trash2 size={12} /> Clear
-              </Btn>
-            )}
             <Btn variant="primary" onClick={save} disabled={saving || !defaultModel}>
               <Save size={12} /> {saved ? "Saved" : "Save default"}
             </Btn>
@@ -152,8 +136,9 @@ export default function RoutingPage() {
           )}
 
           <p className="mt-4 text-[12px] leading-relaxed text-dim">
-            If the same model is available on more than one provider, the gateway tries a healthy key from the
-            first provider and fails over automatically when a key hits a rate/quota limit or stops responding.
+            If the same model is available on more than one provider, the gateway tries a healthy key from the first
+            provider and fails over automatically when a key hits a rate/quota limit or stops responding. If the saved
+            default is invalid or removed from every key, it is re-picked automatically from your enabled models.
           </p>
         </Panel>
 
@@ -178,12 +163,14 @@ export default function RoutingPage() {
 
           <Panel title="LIVE MODELS" meta={<Silk className="text-ghost">{models.length} TOTAL</Silk>} bodyClass="p-0">
             <div className="max-h-64 divide-y divide-hair overflow-y-auto">
-              {models.length === 0 && (
+              {models.filter((m) => m.selected).length === 0 && (
                 <p className="px-4 py-4 font-mono text-[11px] text-ghost">
-                  {loading ? "fetching live models…" : "no live models found"}
+                  {loading ? "fetching live models…" : "no enabled live models yet — enable models in Model Explorer"}
                 </p>
               )}
-              {models.map((m) => (
+              {models
+                .filter((m) => m.selected)
+                .map((m) => (
                 <div key={m.slug} className="flex items-center gap-2 px-4 py-2">
                   <span className="font-mono text-[11px] text-ink">{m.id}</span>
                   <span className="font-mono text-[10px] text-ghost">{m.providerName}</span>

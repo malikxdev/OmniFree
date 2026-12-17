@@ -28,6 +28,26 @@ interface Group {
   keys: KeyRow[];
 }
 
+interface AccountRow {
+  keyId: string;
+  providerId: string;
+  label: string;
+  account: {
+    ok: boolean;
+    plan?: string;
+    limits?: Array<{ label: string; value: string }>;
+    notes?: string[];
+    source?: string;
+    message: string;
+  };
+  tracked: {
+    status: string;
+    dailyRequestsUsed: number;
+    dailyRequestLimit: number;
+    monthlyTokensUsed: number;
+  };
+}
+
 const TONE: Record<string, Tone> = { healthy: "green", cooldown: "amber", exhausted: "amber", invalid: "red" };
 
 type ProviderInfo = Group["provider"];
@@ -45,6 +65,7 @@ export default function KeysPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+  const [accounts, setAccounts] = useState<Record<string, AccountRow>>({});
 
   const toggleGroup = (id: string) => {
     setOpenGroups((prev) => {
@@ -66,11 +87,23 @@ export default function KeysPage() {
       .catch(() => {});
   }, []);
 
+  const loadAccounts = useCallback(() => {
+    fetch("/api/accounts")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { accounts?: AccountRow[] } | null) => {
+        const map: Record<string, AccountRow> = {};
+        for (const a of d?.accounts ?? []) map[a.keyId] = a;
+        setAccounts(map);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     load();
+    loadAccounts();
     const t = setInterval(load, 8000);
     return () => clearInterval(t);
-  }, [load]);
+  }, [load, loadAccounts]);
 
   const patch = async (body: Record<string, unknown>) => {
     await fetch("/api/keys", {
@@ -112,6 +145,7 @@ export default function KeysPage() {
     setBaseUrl("");
     setVerify({ busy: false });
     load();
+    loadAccounts();
   };
 
   const bulk = async (body: Record<string, unknown>) => {
@@ -196,6 +230,7 @@ export default function KeysPage() {
                   </Btn>
                 </header>
                 {isOpen && (
+                  <>
                   <div className="overflow-x-auto">
                     <table className="w-full min-w-[860px] border-collapse text-left">
                   <thead>
@@ -286,6 +321,7 @@ export default function KeysPage() {
                                   body: JSON.stringify({ action: "delete", id: k.id }),
                                 });
                                 load();
+                                loadAccounts();
                               }}
                               className="flex h-6 w-6 items-center justify-center border border-hair text-ghost hover:border-fault/50 hover:text-fault"
                             >
@@ -298,6 +334,46 @@ export default function KeysPage() {
                   </tbody>
                 </table>
               </div>
+                  <div className="grid gap-2 border-t border-hair bg-well p-4">
+                    {g.keys.map((k) => {
+                      const acc = accounts[k.id];
+                      return (
+                        <div key={k.id} className="panel-face border border-hair px-3 py-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Silk className="text-ghost">{k.label.toUpperCase()} · PROVIDER PLAN / LIMITS</Silk>
+                            {acc?.account.plan && <Pill tone="green">{acc.account.plan}</Pill>}
+                            <span className="ml-auto font-mono text-[10px] text-ghost">
+                              tracked: {acc?.tracked.dailyRequestsUsed ?? k.dailyRequestsUsed}/
+                              {acc?.tracked.dailyRequestLimit ?? k.dailyRequestLimit} requests today ·{" "}
+                              {fmtCompact(acc?.tracked.monthlyTokensUsed ?? k.monthlyTokensUsed)} tokens this month
+                            </span>
+                          </div>
+                          {acc?.account.ok ? (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {acc.account.limits?.map((l) => (
+                                <span
+                                  key={l.label}
+                                  className="border border-hair px-2 py-1 font-mono text-[10px] text-dim"
+                                >
+                                  {l.label}: <span className="text-ink">{l.value}</span>
+                                </span>
+                              ))}
+                              {acc.account.notes?.map((n) => (
+                                <p key={n} className="w-full font-mono text-[10px] leading-relaxed text-ghost">
+                                  {n}
+                                </p>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="mt-2 font-mono text-[10px] leading-relaxed text-ghost">
+                              {acc ? acc.account.message : "fetching provider plan/limits…"}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  </>
                 )}
               </section>
             );

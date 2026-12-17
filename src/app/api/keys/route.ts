@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { providerKeys } from "@/db/schema";
 import { getSessionUser, unauthorized } from "@/lib/auth";
-import { effectiveStatus } from "@/lib/gateway";
+import { effectiveStatus, repairProviderKeys } from "@/lib/gateway";
 import { encrypt, keyHint } from "@/lib/vault";
 import { PROVIDERS, providerById } from "@/lib/catalog";
 import { fetchProviderModels } from "@/lib/provider-api";
@@ -15,7 +15,7 @@ export async function GET() {
   const user = await getSessionUser();
   if (!user) return unauthorized();
 
-  const rows = await db.select().from(providerKeys).where(eq(providerKeys.userId, user.id));
+  const rows = await repairProviderKeys(user.id);
 
   const grouped = PROVIDERS.map((p) => ({
     provider: { id: p.id, name: p.name, short: p.short, baseUrl: p.baseUrl, keyPlaceholder: p.keyPlaceholder },
@@ -173,7 +173,7 @@ export async function POST(req: Request) {
       label: body.label,
       encryptedApiKey: encrypt(body.apiKey),
       keyHint: keyHint(body.apiKey),
-      customBaseUrl: body.customBaseUrl || null,
+      customBaseUrl: body.customBaseUrl?.trim() || null,
       priority: body.priority ?? 1,
       status: "healthy",
       isActive: true,

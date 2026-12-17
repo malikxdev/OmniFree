@@ -11,7 +11,7 @@ import {
 } from "@/db/schema";
 import { providerById, type ProviderDef } from "./catalog";
 import { decrypt } from "./vault";
-import { callProviderChat, fetchProviderModelsCached } from "./provider-api";
+import { callProviderChat, fetchProviderModelsCached, normalizeModelId } from "./provider-api";
 
 /* ------------------------------------------------------------------ *
  * OmniFree Gateway request pipeline
@@ -27,6 +27,8 @@ export interface ChainHop {
   provider_id: string;
   model_id: string;
   timeout_ms: number;
+  /** Keys that actually support this model; keeps non-supporting keys off the hot path. */
+  key_ids?: string[];
 }
 
 export interface HopTrace {
@@ -169,9 +171,47 @@ async function cachePut(key: string, userId: string, payload: CachePayload, ttl:
 
 /* --------------------------- route resolution ------------------------ */
 
+/** Clean persisted allowlists: drop malformed ids; a fully-corrupt list recovers to "all live". */
+export function sanitizeEnabledModels(list: string[] | null): { next: string[] | null; changed: boolean } {
+  if (list == null) return { next: null, changed: false };
+  const clean: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const id = normalizeModelId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    clean.push(id);
+  }
+  // A non-empty list with only invalid entries was corruption, not "disable everything".
+  const next = list.length > 0 && clean.length === 0 ? null : clean;
+  const changed = next === null ? list.length > 0 : next.length !== list.length || next.some((v, i) => v !== list[i]);
+  return { next, changed };
+}
+
+/** Normalize stored key rows (backendModels, base URL whitespace) before any routing decision. */
+export async function repairProviderKeys(userId: string): Promise<ProviderKey[]> {
+  const rows = await db.select().from(providerKeys).where(eq(providerKeys.userId, userId));
+  for (const row of rows) {
+    const { next, changed } = sanitizeEnabledModels(row.enabledModels);
+    const trimmedBase = row.customBaseUrl?.trim() || null;
+    const baseChanged = row.customBaseUrl !== null && trimmedBase !== row.customBaseUrl;
+    if (!changed && !baseChanged) continue;
+    await db
+      .update(providerKeys)
+      .set({
+        ...(changed ? { enabledModels: next } : {}),
+        ...(baseChanged ? { customBaseUrl: trimmedBase } : {}),
+      })
+      .where(eq(providerKeys.id, row.id));
+    row.enabledModels = next;
+    row.customBaseUrl = trimmedBase;
+  }
+  return rows;
+}
+
 async function keySupportsModel(userId: string, key: ProviderKey, modelId: string): Promise<boolean> {
   // Explicit allowlist wins (also holds manually added custom models).
-  if (key.enabledModels != null) return key.enabledModels.includes(modelId);
+  if (key.enabledModels != null) return key.enabledModels.some((m) => normalizeModelId(m) === modelId);
   // null = all models allowed: try the key even if discovery is temporarily down.
   const provider = providerById(key.providerId);
   if (!provider) return false;
@@ -188,7 +228,96 @@ export async function getDefaultModel(userId: string): Promise<string | null> {
     .where(and(eq(routingRules.userId, userId), eq(routingRules.aliasName, "default")))
     .limit(1);
   const row = rows[0];
-  return row?.description?.trim() || row?.fallbackChain?.[0]?.model_id || null;
+  const raw = row?.description?.trim() || row?.fallbackChain?.[0]?.model_id || "";
+  return normalizeModelId(raw);
+}
+
+export async function saveDefaultModel(userId: string, model: string | null): Promise<void> {
+  if (!model) {
+    await db
+      .delete(routingRules)
+      .where(and(eq(routingRules.userId, userId), eq(routingRules.aliasName, "default")));
+    return;
+  }
+  const values = {
+    strategy: "priority" as const,
+    fallbackChain: [{ provider_id: "*", model_id: model, timeout_ms: 45_000 }],
+    enableCache: false,
+    cacheTtlSeconds: 3600,
+    cooldownSeconds: 60,
+    description: model,
+  };
+  const existing = await db
+    .select()
+    .from(routingRules)
+    .where(and(eq(routingRules.userId, userId), eq(routingRules.aliasName, "default")))
+    .limit(1);
+  if (existing[0]) {
+    await db.update(routingRules).set(values).where(eq(routingRules.id, existing[0].id));
+  } else {
+    await db.insert(routingRules).values({ userId, aliasName: "default", ...values });
+  }
+}
+
+/** Models the user's active keys can serve right now, with how many keys/providers back each id. */
+export async function availableModelsByKey(
+  userId: string,
+  keys: ProviderKey[],
+): Promise<Map<string, { keyIds: Set<string>; providers: Set<string>; healthyKeyIds: Set<string> }>> {
+  const out = new Map<string, { keyIds: Set<string>; providers: Set<string>; healthyKeyIds: Set<string> }>();
+  const now = new Date();
+  const active = keys.filter((k) => k.isActive);
+  await Promise.all(
+    active.map(async (k) => {
+      const provider = providerById(k.providerId);
+      if (!provider) return;
+      let models: string[] = [];
+      if (k.enabledModels != null) {
+        models = k.enabledModels.map((m) => normalizeModelId(m)).filter((m): m is string => Boolean(m));
+      } else {
+        const apiKey = decrypt(k.encryptedApiKey);
+        if (!apiKey) return;
+        const res = await fetchProviderModelsCached(`${userId}:${provider.id}:${k.id}`, provider, apiKey, k.customBaseUrl);
+        models = res.ok ? res.models : [];
+      }
+      const healthy = effectiveStatus(k, now) === "healthy";
+      for (const modelId of new Set(models)) {
+        const entry = out.get(modelId) ?? { keyIds: new Set(), providers: new Set(), healthyKeyIds: new Set() };
+        entry.keyIds.add(k.id);
+        entry.providers.add(provider.id);
+        if (healthy) entry.healthyKeyIds.add(k.id);
+        out.set(modelId, entry);
+      }
+    }),
+  );
+  return out;
+}
+
+/**
+ * Keep the saved default usable: if it is missing, malformed or no longer enabled on any
+ * active key, auto-pick the model backed by the most keys (preferring healthy keys) and persist it.
+ */
+export async function ensureDefaultModel(userId: string): Promise<string | null> {
+  const keys = await repairProviderKeys(userId);
+  const current = await getDefaultModel(userId);
+  const available = await availableModelsByKey(userId, keys);
+
+  if (current && available.has(current)) return current;
+
+  if (!available.size) {
+    if (current) await saveDefaultModel(userId, null);
+    return null;
+  }
+  const ranked = [...available.entries()].sort(
+    (a, b) =>
+      b[1].healthyKeyIds.size - a[1].healthyKeyIds.size ||
+      b[1].keyIds.size - a[1].keyIds.size ||
+      b[1].providers.size - a[1].providers.size ||
+      a[0].localeCompare(b[0]),
+  );
+  const chosen = ranked[0][0];
+  if (chosen !== current) await saveDefaultModel(userId, chosen);
+  return chosen;
 }
 
 /**
@@ -198,13 +327,16 @@ export async function getDefaultModel(userId: string): Promise<string | null> {
  *  - provider/model slug -> that provider only (still fails over across its keys)
  */
 export async function resolveRoute(modelInput: string | null, userId: string) {
-  const raw = (modelInput ?? "").trim();
+  const rawInput = (modelInput ?? "").trim();
+  const normalizedRaw = rawInput ? normalizeModelId(rawInput) : null;
+  if (rawInput && !normalizedRaw) return null;
+  const raw = normalizedRaw ?? "";
   const wantsDefault = !raw || raw === "default" || raw === "auto" || raw.startsWith("auto/");
   let modelId = "";
   let restrictProvider: string | null = null;
 
   if (wantsDefault) {
-    const def = await getDefaultModel(userId);
+    const def = await ensureDefaultModel(userId);
     if (!def) return null;
     modelId = def;
   } else {
@@ -222,23 +354,30 @@ export async function resolveRoute(modelInput: string | null, userId: string) {
       modelId = raw;
     }
   }
+  if (!normalizeModelId(modelId) || normalizeModelId(modelId) !== modelId) return null;
 
-  const pool = await db.select().from(providerKeys).where(eq(providerKeys.userId, userId));
+  const pool = await repairProviderKeys(userId);
   const active = pool.filter((k) => k.isActive && (!restrictProvider || k.providerId === restrictProvider));
   const checked = await Promise.all(
     active.map(async (key) => ({ key, supports: await keySupportsModel(userId, key, modelId) })),
   );
   const supporting = checked.filter((r) => r.supports).map((r) => r.key);
 
-  const groups = new Map<string, { provider_id: string; priority: number; created: number }>();
+  const groups = new Map<string, { provider_id: string; priority: number; created: number; key_ids: string[] }>();
   for (const k of supporting) {
     const created = k.createdAt.getTime();
     const g = groups.get(k.providerId);
     if (!g) {
-      groups.set(k.providerId, { provider_id: k.providerId, priority: k.priority, created });
+      groups.set(k.providerId, {
+        provider_id: k.providerId,
+        priority: k.priority,
+        created,
+        key_ids: [k.id],
+      });
     } else {
       g.priority = Math.min(g.priority, k.priority);
       g.created = Math.min(g.created, created);
+      g.key_ids.push(k.id);
     }
   }
   const ordered = [...groups.values()].sort((a, b) => a.priority - b.priority || a.created - b.created);
@@ -252,7 +391,12 @@ export async function resolveRoute(modelInput: string | null, userId: string) {
     enableCache: false,
     cacheTtl: 3600,
     cooldownSeconds: 60,
-    chain: ordered.map((g) => ({ provider_id: g.provider_id, model_id: modelId, timeout_ms: 45_000 })),
+    chain: ordered.map((g) => ({
+      provider_id: g.provider_id,
+      model_id: modelId,
+      timeout_ms: 45_000,
+      key_ids: g.key_ids,
+    })) as ChainHop[],
   };
 }
 
@@ -441,8 +585,15 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     );
   }
 
-  if (session.allowedModels && session.allowedModels.length && !session.allowedModels.includes(requestedModel)) {
-    return errorResponse(protocol, 403, "permission_error", `This gateway key is not permitted to use ${requestedModel}.`);
+  if (session.allowedModels && session.allowedModels.length) {
+    const allowedCandidates = [
+      requestedModel,
+      route.modelId,
+      ...route.chain.map((h) => `${h.provider_id}/${h.model_id}`),
+    ];
+    if (!allowedCandidates.some((v) => session.allowedModels!.includes(v))) {
+      return errorResponse(protocol, 403, "permission_error", `This gateway key is not permitted to use ${requestedModel}.`);
+    }
   }
 
   /* ---- cache lookup ---- */
@@ -494,7 +645,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   }
 
   /* ---- pool + live upstream failover (multiple keys per provider, then next hop) ---- */
-  const poolRows = await db.select().from(providerKeys).where(eq(providerKeys.userId, session.userId));
+  const poolRows = await repairProviderKeys(session.userId);
   const upstreamPayload = openAiPayloadFromRequest(protocol, body);
   const traces: HopTrace[] = [];
   let chosen:
@@ -507,11 +658,14 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         latencyMs: number;
       }
     | null = null;
-  let lastFailure: { status: number; message: string } | null = null;
+  let lastFailure: { status: number; kind: string; message: string } | null = null;
   const now = new Date();
 
   for (const hop of route.chain) {
-    const candidates = poolRows.filter((k) => k.providerId === hop.provider_id);
+    const hopKeyIds = hop.key_ids?.length ? new Set(hop.key_ids) : null;
+    const candidates = poolRows.filter(
+      (k) => k.providerId === hop.provider_id && (!hopKeyIds || hopKeyIds.has(k.id)),
+    );
     if (!candidates.length) {
       traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: "—", outcome: "NO_KEY", ms: 0 });
       continue;
@@ -537,7 +691,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
 
     let triedAny = false;
     for (const key of ordered) {
-      if (key.enabledModels != null && !key.enabledModels.includes(hop.model_id)) {
+      if (key.enabledModels != null && !key.enabledModels.some((m) => normalizeModelId(m) === hop.model_id)) {
         traces.push({
           provider: hop.provider_id,
           model: hop.model_id,
@@ -582,7 +736,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       }
 
       const ms = Date.now() - attemptStart;
-      lastFailure = { status: result.status, message: result.message };
+      lastFailure = { status: result.status, kind: result.kind, message: result.message };
       const update: Partial<typeof providerKeys.$inferInsert> = {};
       let outcome = result.status ? String(result.status) : "ERR";
       if (result.kind === "rate_limit") {
@@ -639,13 +793,45 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       errorMessage,
       trace,
     });
+    if (!lastFailure) {
+      return errorResponse(
+        protocol,
+        503,
+        "overloaded_error",
+        `All keys in the fallback chain are unavailable. Hops: ${trace || "chain empty"}`,
+      );
+    }
+    const lower = lastFailure.message.toLowerCase();
+    if (lastFailure.kind === "rate_limit") {
+      return errorResponse(
+        protocol,
+        429,
+        "rate_limit_error",
+        `All keys/hops are rate-limited or out of quota — last error: ${lastFailure.message}`,
+      );
+    }
+    if (lastFailure.kind === "client") {
+      const isModelProblem = /model|not found|does not exist|unsupported|only .* supported/i.test(lower);
+      return errorResponse(
+        protocol,
+        isModelProblem ? 404 : 400,
+        isModelProblem ? "model_not_found_error" : "invalid_request_error",
+        `Upstream rejected the request — last error: ${lastFailure.message}`,
+      );
+    }
+    if (lastFailure.kind === "auth") {
+      return errorResponse(
+        protocol,
+        502,
+        "upstream_auth_error",
+        `Upstream provider rejected its stored key — last error: ${lastFailure.message}`,
+      );
+    }
     return errorResponse(
       protocol,
-      lastFailure?.status === 429 ? 429 : 503,
-      lastFailure?.status === 429 ? "rate_limit_error" : "overloaded_error",
-      lastFailure
-        ? `All keys/hops failed — last error: ${lastFailure.message}`
-        : `All keys in the fallback chain are unavailable. Hops: ${trace || "chain empty"}`,
+      503,
+      "overloaded_error",
+      `All keys/hops failed — last error: ${lastFailure.message}`,
     );
   }
 

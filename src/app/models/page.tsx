@@ -2,9 +2,40 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Plus, Search, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Plus, Search, Trash2, X } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Btn, CopyBtn, inputCls, Led, Panel, Pill, Silk } from "@/components/ui";
+
+interface ModelDetail {
+  id: string;
+  name?: string;
+  description?: string;
+  context?: number;
+  maxOutput?: number;
+  inputPrice?: number;
+  outputPrice?: number;
+  cacheReadPrice?: number;
+  cacheWritePrice?: number;
+  priceUnit?: string;
+  isFree?: boolean;
+  isPro?: boolean;
+  isPartner?: boolean;
+  isFeatured?: boolean;
+  tags?: string[];
+  inputTypes?: string[];
+  status?: string;
+  type?: string;
+  owner?: string;
+  group?: string;
+  discountPercent?: number;
+  promoEndAt?: string;
+  hasTokenPackage?: boolean;
+  hasPackageDeal?: boolean;
+  usageCount?: number;
+  uptimePct?: number;
+  uptimeStatus?: string;
+  extra?: Record<string, string | number | boolean>;
+}
 
 interface ApiRow {
   id: string;
@@ -20,6 +51,9 @@ interface ApiRow {
   message: string;
   latencyMs: number;
   models: string[];
+  details: ModelDetail[];
+  selectedModels: string[];
+  enabledMode: "all" | "custom" | "none";
 }
 
 interface ModelRow {
@@ -29,17 +63,62 @@ interface ModelRow {
   providerShort: string;
   slug: string;
   selected: boolean;
+  detail?: ModelDetail;
 }
 
 interface Payload {
   apis: ApiRow[];
   models: ModelRow[];
+  defaultModel?: string | null;
+}
+
+const fmtNum = (n: number) => n.toLocaleString("en-US");
+const fmtContext = (n: number) => {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+};
+const fmtPrice = (n: number) => (Number.isInteger(n) ? fmtNum(n) : n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ""));
+
+function detailRows(d: ModelDetail): Array<[string, string]> {
+  const rows: Array<[string, string]> = [];
+  const add = (label: string, value: string | number | boolean | undefined | null) => {
+    if (value === undefined || value === null || value === "") return;
+    rows.push([label, String(value)]);
+  };
+  add("Provider name", d.name);
+  add("Context window", d.context != null ? `${fmtNum(d.context)} tokens` : undefined);
+  add("Max output", d.maxOutput != null ? `${fmtNum(d.maxOutput)} tokens` : undefined);
+  const unit = d.priceUnit ? ` ${d.priceUnit}` : "";
+  add("Input price", d.inputPrice != null ? `${fmtPrice(d.inputPrice)}${unit}` : undefined);
+  add("Output price", d.outputPrice != null ? `${fmtPrice(d.outputPrice)}${unit}` : undefined);
+  add("Cache read price", d.cacheReadPrice != null ? `${fmtPrice(d.cacheReadPrice)}${unit}` : undefined);
+  add("Cache write price", d.cacheWritePrice != null ? `${fmtPrice(d.cacheWritePrice)}${unit}` : undefined);
+  add("Free", d.isFree == null ? undefined : d.isFree ? "yes" : "no");
+  add("Pro", d.isPro == null ? undefined : d.isPro ? "yes" : "no");
+  add("Partner", d.isPartner == null ? undefined : d.isPartner ? "yes" : "no");
+  add("Featured", d.isFeatured == null ? undefined : d.isFeatured ? "yes" : "no");
+  add("Tags", d.tags?.length ? d.tags.join(", ") : undefined);
+  add("Input types", d.inputTypes?.length ? d.inputTypes.join(", ") : undefined);
+  add("Status", d.status);
+  add("Type", d.type);
+  add("Owner", d.owner);
+  add("Group", d.group);
+  add("Discount", d.discountPercent != null ? `${d.discountPercent}%` : undefined);
+  add("Promo ends", d.promoEndAt);
+  add("Token package", d.hasTokenPackage == null ? undefined : d.hasTokenPackage ? "yes" : "no");
+  add("Package deal", d.hasPackageDeal == null ? undefined : d.hasPackageDeal ? "yes" : "no");
+  add("Usage count", d.usageCount != null ? fmtNum(d.usageCount) : undefined);
+  add("Uptime", d.uptimePct != null ? `${d.uptimePct}%${d.uptimeStatus ? ` · ${d.uptimeStatus}` : ""}` : undefined);
+  for (const [k, v] of Object.entries(d.extra ?? {})) add(k, v);
+  return rows;
 }
 
 export default function ModelsPage() {
   const [data, setData] = useState<Payload | null>(null);
   const [q, setQ] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newModel, setNewModel] = useState<Record<string, string>>({});
@@ -54,18 +133,13 @@ export default function ModelsPage() {
     load();
   }, []);
 
-  const selectedKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const m of data?.models ?? []) if (m.selected) set.add(m.slug);
-    return set;
-  }, [data]);
-
   const needle = q.trim().toLowerCase();
 
   const visibleApis = useMemo(() => {
     if (!data) return [];
     return data.apis
       .map((api) => {
+        const detailMap = new Map(api.details.map((d) => [d.id, d]));
         const metaMatch =
           !needle ||
           api.providerName.toLowerCase().includes(needle) ||
@@ -75,15 +149,21 @@ export default function ModelsPage() {
           api.keyHint.toLowerCase().includes(needle) ||
           (api.customBaseUrl ?? "").toLowerCase().includes(needle);
         const matchedModels = needle
-          ? api.models.filter(
-              (m) =>
+          ? api.models.filter((m) => {
+              const d = detailMap.get(m);
+              return (
                 m.toLowerCase().includes(needle) ||
-                `${api.providerId}/${m}`.toLowerCase().includes(needle),
-            )
+                `${api.providerId}/${m}`.toLowerCase().includes(needle) ||
+                (d?.name ?? "").toLowerCase().includes(needle) ||
+                (d?.description ?? "").toLowerCase().includes(needle) ||
+                (d?.tags ?? []).some((t) => t.toLowerCase().includes(needle))
+              );
+            })
           : api.models;
         const show = !needle || metaMatch || matchedModels.length > 0;
         const models = needle && matchedModels.length > 0 ? matchedModels : api.models;
-        return { api, show, models, matched: needle ? matchedModels.length > 0 : false, metaMatch };
+        const details = api.live ? api.details.filter((d) => models.includes(d.id)) : [];
+        return { api, show, models, details, matched: needle ? matchedModels.length > 0 : false, metaMatch };
       })
       .filter((x) => x.show);
   }, [data, needle]);
@@ -99,37 +179,38 @@ export default function ModelsPage() {
     });
   };
 
-  const saveSelection = async (providerId: string, ids: string[]) => {
-    if (!data) return;
-    const allIds = data.models.filter((m) => m.provider === providerId).map((m) => m.id);
-    const unique = [...new Set(ids)].filter((id) => allIds.includes(id));
-    const all = allIds.length > 0 && unique.length === allIds.length;
+  const toggleDetail = (key: string) => {
+    setOpenDetails((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const saveSelection = async (api: ApiRow, ids: string[]) => {
+    const unique = [...new Set(ids)].filter((id) => api.models.includes(id));
+    const all = api.models.length > 0 && unique.length === api.models.length;
     const payloadModels = all ? null : unique;
-    setBusy(providerId);
+    setBusy(api.id);
     setError(null);
     try {
       const r = await fetch("/api/models", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "setModels", providerId, models: payloadModels }),
+        body: JSON.stringify({
+          action: "setModels",
+          providerId: api.providerId,
+          keyId: api.id,
+          models: payloadModels,
+        }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         setError(d.error ?? "Could not save model selection.");
         return;
       }
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              models: prev.models.map((m) =>
-                m.provider === providerId
-                  ? { ...m, selected: payloadModels === null ? true : payloadModels.includes(m.id) }
-                  : m,
-              ),
-            }
-          : prev,
-      );
+      await load();
     } catch {
       setError("Network error while saving model selection.");
     } finally {
@@ -137,39 +218,63 @@ export default function ModelsPage() {
     }
   };
 
-  const toggleModel = (providerId: string, modelId: string) => {
-    if (!data) return;
-    const current = data.models.filter((x) => x.provider === providerId && x.selected).map((x) => x.id);
+  const toggleModel = (api: ApiRow, modelId: string) => {
+    const current = api.selectedModels;
     const next = current.includes(modelId) ? current.filter((id) => id !== modelId) : [...current, modelId];
-    void saveSelection(providerId, next);
+    void saveSelection(api, next);
   };
 
-  const selectAllForProvider = (providerId: string, select: boolean) => {
-    if (!data) return;
-    const allIds = data.models.filter((m) => m.provider === providerId).map((m) => m.id);
-    void saveSelection(providerId, select ? allIds : []);
+  const selectAllForApi = (api: ApiRow, select: boolean) => {
+    void saveSelection(api, select ? api.models : []);
   };
 
-  const addCustomModel = async (providerId: string) => {
-    const modelId = (newModel[providerId] ?? "").trim();
+  const addCustomModel = async (api: ApiRow) => {
+    const modelId = (newModel[api.id] ?? "").trim();
     if (!modelId) return;
-    setBusy(providerId);
+    setBusy(api.id);
     setError(null);
     try {
       const r = await fetch("/api/models", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "addModel", providerId, modelId }),
+        body: JSON.stringify({ action: "addModel", providerId: api.providerId, keyId: api.id, modelId }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         setError(d.error ?? "Could not add custom model.");
         return;
       }
-      setNewModel((prev) => ({ ...prev, [providerId]: "" }));
+      setNewModel((prev) => ({ ...prev, [api.id]: "" }));
       await load();
     } catch {
       setError("Network error while adding custom model.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeModel = async (api: ApiRow, modelId: string) => {
+    setBusy(api.id);
+    setError(null);
+    try {
+      const r = await fetch("/api/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "removeModel",
+          providerId: api.providerId,
+          keyId: api.id,
+          modelId,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setError(d.error ?? "Could not remove model.");
+        return;
+      }
+      await load();
+    } catch {
+      setError("Network error while removing model.");
     } finally {
       setBusy(null);
     }
@@ -180,7 +285,7 @@ export default function ModelsPage() {
       <PageHead
         eyebrow="PAGE 03 · LIVE MODEL EXPLORER"
         title="Model Explorer"
-        desc="Models are fetched live from each provider API using your own keys. Click any API to expand its full model list, then tick the models your gateway is allowed to route."
+        desc="Models and their full details are fetched live from each provider API using your own keys. Expand any API to select, deselect, add or remove models."
         right={
           data && (
             <div className="flex items-center gap-2 font-mono text-[11px] text-dim tnum">
@@ -199,7 +304,7 @@ export default function ModelsPage() {
           <input
             type="search"
             className={`${inputCls} pl-9`}
-            placeholder="search model, API, provider or key label…"
+            placeholder="search model, description, API, provider or key label…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -219,11 +324,12 @@ export default function ModelsPage() {
       {error && <p className="mb-4 font-mono text-[11px] text-fault">{error}</p>}
 
       <div className="mb-4 flex flex-col gap-3">
-        {visibleApis.map(({ api, models: shownModels, matched, metaMatch }) => {
-          const isOpen = expanded.has(api.id) || (needle.length > 0 && (matched || metaMatch));
-          const providerModels = data?.models.filter((m) => m.provider === api.providerId) ?? [];
-          const enabledForProvider = providerModels.filter((m) => m.selected).length;
-          const pending = busy === api.providerId;
+        {visibleApis.map(({ api, models: shownModels, details }) => {
+          const isOpen = expanded.has(api.id) || (needle.length > 0 && (shownModels.length > 0 || !api.live));
+          const detailMap = new Map(details.map((d) => [d.id, d]));
+          const liveIds = new Set(api.details.map((d) => d.id));
+          const enabledForApi = api.selectedModels.length;
+          const pending = busy === api.id;
           return (
             <section key={api.id} className="panel-face border border-hair">
               <button
@@ -250,7 +356,9 @@ export default function ModelsPage() {
                 {!api.isActive && <Pill tone="amber">disabled</Pill>}
                 <span className="ml-auto flex items-center gap-2">
                   {api.live ? (
-                    <Pill tone="green">{api.models.length} models</Pill>
+                    <Pill tone="green">
+                      {api.models.length} models · {enabledForApi} enabled
+                    </Pill>
                   ) : (
                     <Pill tone="red">fetch failed</Pill>
                   )}
@@ -265,23 +373,42 @@ export default function ModelsPage() {
                       <p className="mt-2 font-mono text-[10px] text-ghost">
                         Check the API key / base URL on the Key Pool page, or add the model manually below.
                       </p>
+                      {api.models.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {api.models.map((modelId) => (
+                            <span
+                              key={modelId}
+                              className="flex items-center gap-2 border border-hair bg-well px-2 py-1 font-mono text-[10px] text-dim"
+                            >
+                              {modelId}
+                              <button
+                                type="button"
+                                title="Remove model"
+                                disabled={pending}
+                                onClick={() => void removeModel(api, modelId)}
+                                className="text-ghost hover:text-fault disabled:opacity-40"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <div className="mt-3 flex flex-wrap items-center gap-2">
                         <input
                           className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
                           placeholder="custom model id (e.g. mimo-v2.6-flash:sale)"
-                          value={newModel[api.providerId] ?? ""}
-                          onChange={(e) =>
-                            setNewModel((prev) => ({ ...prev, [api.providerId]: e.target.value }))
-                          }
+                          value={newModel[api.id] ?? ""}
+                          onChange={(e) => setNewModel((prev) => ({ ...prev, [api.id]: e.target.value }))}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") void addCustomModel(api.providerId);
+                            if (e.key === "Enter") void addCustomModel(api);
                           }}
                         />
                         <Btn
                           variant="primary"
                           className="h-8"
-                          onClick={() => void addCustomModel(api.providerId)}
-                          disabled={pending || !(newModel[api.providerId] ?? "").trim()}
+                          onClick={() => void addCustomModel(api)}
+                          disabled={pending || !(newModel[api.id] ?? "").trim()}
                         >
                           <Plus size={12} /> Add custom model
                         </Btn>
@@ -292,49 +419,137 @@ export default function ModelsPage() {
                       <div className="flex flex-wrap items-center gap-2 border-b border-hair bg-well px-4 py-2.5">
                         <Silk className="text-ghost">
                           {needle ? "MATCHING MODELS" : "ALL MODELS FROM THIS API"} · {shownModels.length} ·{" "}
-                          {enabledForProvider} ENABLED
+                          {enabledForApi} ENABLED
                         </Silk>
-                        <span className="font-mono text-[10px] text-ghost">
-                          fetched in {api.latencyMs}ms
-                        </span>
+                        <span className="font-mono text-[10px] text-ghost">fetched in {api.latencyMs}ms</span>
                         <div className="ml-auto flex items-center gap-2">
                           <Btn
                             className="h-7 px-2.5"
-                            onClick={() => selectAllForProvider(api.providerId, true)}
-                            disabled={pending || enabledForProvider === providerModels.length}
+                            onClick={() => selectAllForApi(api, true)}
+                            disabled={pending || enabledForApi === api.models.length}
                           >
                             <Check size={11} /> Select all
                           </Btn>
                           <Btn
                             className="h-7 px-2.5"
-                            onClick={() => selectAllForProvider(api.providerId, false)}
-                            disabled={pending || enabledForProvider === 0}
+                            onClick={() => selectAllForApi(api, false)}
+                            disabled={pending || enabledForApi === 0}
                           >
                             <X size={11} /> Deselect all
                           </Btn>
                         </div>
                       </div>
-                      <div className="grid gap-2 p-4 sm:grid-cols-2 xl:grid-cols-3">
+                      <div className="grid items-start gap-2 p-4 sm:grid-cols-2 xl:grid-cols-3">
                         {shownModels.map((modelId) => {
                           const slug = `${api.providerId}/${modelId}`;
-                          const checked = selectedKeys.has(slug);
+                          const checked = api.selectedModels.includes(modelId);
+                          const detail = detailMap.get(modelId);
+                          const isLive = liveIds.has(modelId);
+                          const detailKey = `${api.id}:${modelId}`;
+                          const detailOpen = openDetails.has(detailKey);
+                          const rows = detail ? detailRows(detail) : [];
                           return (
                             <div
                               key={modelId}
-                              className={`flex items-center gap-2.5 border px-3 py-2 ${
-                                checked ? "border-led/30 bg-led/[0.04]" : "border-hair bg-well"
-                              }`}
+                              className={`border ${checked ? "border-led/30 bg-led/[0.04]" : "border-hair bg-well"}`}
                             >
-                              <input
-                                type="checkbox"
-                                aria-label={`Enable ${slug}`}
-                                checked={checked}
-                                disabled={pending}
-                                onChange={() => toggleModel(api.providerId, modelId)}
-                                className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#37d67a] disabled:cursor-not-allowed disabled:opacity-40"
-                              />
-                              <span className="min-w-0 flex-1 font-mono text-[11px] break-all text-ink">{modelId}</span>
-                              <CopyBtn text={slug} />
+                              <div className="flex items-start gap-2.5 px-3 py-2">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${slug}`}
+                                  checked={checked}
+                                  disabled={pending}
+                                  onChange={() => toggleModel(api, modelId)}
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#37d67a] disabled:cursor-not-allowed disabled:opacity-40"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-mono text-[11px] break-all text-ink">{modelId}</div>
+                                  {detail?.name && detail.name !== modelId && (
+                                    <div className="mt-0.5 text-[10px] text-dim">{detail.name}</div>
+                                  )}
+                                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                                    {!isLive && (
+                                      <span className="border border-hair px-1.5 py-0.5 font-mono text-[9px] text-ghost">
+                                        CUSTOM
+                                      </span>
+                                    )}
+                                    {detail?.isFree && (
+                                      <span className="border border-led/30 px-1.5 py-0.5 font-mono text-[9px] text-led">
+                                        FREE
+                                      </span>
+                                    )}
+                                    {detail?.context != null && (
+                                      <span className="border border-hair px-1.5 py-0.5 font-mono text-[9px] text-dim">
+                                        {fmtContext(detail.context)} ctx
+                                      </span>
+                                    )}
+                                    {detail?.inputPrice != null && (
+                                      <span className="border border-hair px-1.5 py-0.5 font-mono text-[9px] text-dim">
+                                        {fmtPrice(detail.inputPrice)} in
+                                      </span>
+                                    )}
+                                    {detail?.outputPrice != null && (
+                                      <span className="border border-hair px-1.5 py-0.5 font-mono text-[9px] text-dim">
+                                        {fmtPrice(detail.outputPrice)} out
+                                      </span>
+                                    )}
+                                    {detail?.type && (
+                                      <span className="border border-hair px-1.5 py-0.5 font-mono text-[9px] text-dim">
+                                        {detail.type}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  title="Show model details"
+                                  aria-label={`Show details for ${slug}`}
+                                  onClick={() => toggleDetail(detailKey)}
+                                  className="mt-0.5 shrink-0 text-ghost hover:text-ink"
+                                >
+                                  <ChevronDown size={13} className={detailOpen ? "rotate-180 transition-transform" : "transition-transform"} />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={isLive ? "Disable / remove this model" : "Remove custom model"}
+                                  aria-label={`Remove ${modelId}`}
+                                  disabled={pending}
+                                  onClick={() => void removeModel(api, modelId)}
+                                  className="mt-0.5 shrink-0 text-ghost hover:text-fault disabled:opacity-40"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                                <CopyBtn text={slug} />
+                              </div>
+                              {detailOpen && (
+                                <div className="border-t border-hair bg-ink/[0.02] px-3 py-2.5">
+                                  {detail ? (
+                                    <>
+                                      {detail.description && (
+                                        <p className="mb-2 text-[11px] leading-relaxed text-dim">{detail.description}</p>
+                                      )}
+                                      <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-2">
+                                        {rows.map(([label, value]) => (
+                                          <div key={label} className="flex gap-1.5 font-mono text-[10px]">
+                                            <dt className="shrink-0 text-ghost">{label}:</dt>
+                                            <dd className="min-w-0 break-words text-dim">{value}</dd>
+                                          </div>
+                                        ))}
+                                      </dl>
+                                      {rows.length === 0 && (
+                                        <p className="font-mono text-[10px] text-ghost">
+                                          Provider returned only the model id for this entry.
+                                        </p>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <p className="font-mono text-[10px] text-ghost">
+                                      Custom model — added manually; the provider's /models list did not include it, so
+                                      no extra details were returned.
+                                    </p>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -347,19 +562,17 @@ export default function ModelsPage() {
                         <input
                           className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
                           placeholder="model id not listed above (e.g. mimo-v2.6-flash:sale)"
-                          value={newModel[api.providerId] ?? ""}
-                          onChange={(e) =>
-                            setNewModel((prev) => ({ ...prev, [api.providerId]: e.target.value }))
-                          }
+                          value={newModel[api.id] ?? ""}
+                          onChange={(e) => setNewModel((prev) => ({ ...prev, [api.id]: e.target.value }))}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") void addCustomModel(api.providerId);
+                            if (e.key === "Enter") void addCustomModel(api);
                           }}
                         />
                         <Btn
                           variant="primary"
                           className="h-8"
-                          onClick={() => void addCustomModel(api.providerId)}
-                          disabled={pending || !(newModel[api.providerId] ?? "").trim()}
+                          onClick={() => void addCustomModel(api)}
+                          disabled={pending || !(newModel[api.id] ?? "").trim()}
                         >
                           <Plus size={12} /> Add
                         </Btn>
