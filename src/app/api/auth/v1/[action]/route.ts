@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
 import { gatewayKeys, type User } from "@/db/schema";
-import { getSessionUser, signIn, signOut, signUp, unauthorized } from "@/lib/auth";
+import { getSessionUser, SESSION_TTL_SECONDS, signIn, signOut, signUp, unauthorized } from "@/lib/auth";
 import { encrypt } from "@/lib/vault";
 
 export const runtime = "nodejs";
@@ -63,7 +63,7 @@ export async function POST(req: NextRequest, ctx: Ctx) {
       return Response.json(
         {
           user: publicUser(user),
-          session: { access_token: "omni_session", token_type: "bearer", expires_in: 604800 },
+          session: { access_token: "omni_session", token_type: "bearer", expires_in: SESSION_TTL_SECONDS },
         },
         { status: 201 },
       );
@@ -82,7 +82,7 @@ export async function POST(req: NextRequest, ctx: Ctx) {
       return Response.json({
         access_token: "omni_session",
         token_type: "bearer",
-        expires_in: 604800,
+        expires_in: SESSION_TTL_SECONDS,
         user: publicUser(user),
       });
     } catch (e) {

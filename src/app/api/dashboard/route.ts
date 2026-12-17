@@ -26,7 +26,7 @@ export async function GET(req: Request) {
 
   const windowed = logs.filter((l) => l.createdAt.getTime() >= cutoff.getTime());
 
-  const statuses = keys.map(effectiveStatus);
+  const statuses = keys.map((k) => effectiveStatus(k));
   const pool = {
     total: keys.length,
     healthy: statuses.filter((s) => s === "healthy").length,

@@ -62,8 +62,8 @@ function NavItem({
       <Link
         href={href}
         title={label}
-        className={`group relative flex h-12 w-14 items-center justify-center transition-colors ${
-          active ? "text-led" : "text-ghost hover:text-ink"
+        className={`group relative flex h-11 w-full items-center gap-3 px-4 font-mono text-[11px] uppercase tracking-[0.12em] transition-colors ${
+          active ? "bg-panel text-led" : "text-dim hover:bg-panel/60 hover:text-ink"
         }`}
       >
         <span
@@ -71,10 +71,8 @@ function NavItem({
             active ? "bg-led shadow-[0_0_8px_#37d67a]" : "bg-transparent"
           }`}
         />
-        <Icon size={17} strokeWidth={1.6} />
-        <span className="pointer-events-none absolute left-[58px] z-50 hidden whitespace-nowrap border border-hair bg-panel px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-ink group-hover:block">
-          {label}
-        </span>
+        <Icon size={16} strokeWidth={1.6} />
+        <span className="truncate">{label}</span>
       </Link>
     );
   }
@@ -142,27 +140,28 @@ export function Shell({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-screen">
-      {/* rack ear: fixed icon rail */}
-      <aside className="fixed bottom-0 left-0 top-0 z-40 hidden w-14 flex-col border-r border-hair bg-well md:flex">
+      {/* rack ear: fixed icon + name rail */}
+      <aside className="fixed bottom-0 left-0 top-0 z-40 hidden w-52 flex-col border-r border-hair bg-well md:flex">
         <Link
           href="/"
-          className="flex h-12 items-center justify-center border-b border-hair text-led transition-colors hover:bg-panel"
+          className="flex h-12 items-center gap-2.5 border-b border-hair px-4 text-led transition-colors hover:bg-panel"
           title="OmniFree Gateway"
         >
           <OmniMark size={20} />
+          <span className="font-mono text-[12px] font-bold tracking-[0.16em] text-ink">OMNIFREE</span>
         </Link>
-        <nav className="flex flex-col">
+        <nav className="flex flex-col py-1.5">
           {NAV.map((n) => (
             <NavItem key={n.href} {...n} vertical active={pathname.startsWith(n.href)} />
           ))}
         </nav>
-        <div className="mt-auto flex flex-col items-center gap-2 border-t border-hair py-3">
+        <div className="mt-auto flex items-center gap-2 border-t border-hair px-4 py-3">
           <Led tone={pool ? ledTone(pool.invalid, pool.total) : "dim"} live />
-          <span className="font-mono text-[9px] tracking-[0.1em] text-ghost">UP</span>
+          <span className="font-mono text-[9px] tracking-[0.1em] text-ghost">GATEWAY {pool ? "UP" : "…"}</span>
         </div>
       </aside>
 
-      <div className="md:pl-14">
+      <div className="md:pl-52">
         {/* front-panel status strip */}
         <header className="panel-face sticky top-0 z-30 flex h-12 items-center gap-4 border-b border-hair px-3 md:px-5">
           <Link href="/" className="flex items-center gap-2 text-led md:hidden">
@@ -170,7 +169,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </Link>
           <div className="hidden items-baseline gap-2 sm:flex">
             <span className="font-mono text-[12px] font-bold tracking-[0.16em] text-ink">OMNIFREE</span>
-            <Silk className="text-ghost">GATEWAY · v1.4</Silk>
+            <Silk className="text-ghost">GATEWAY · v1.0.1</Silk>
           </div>
 
           <div className="flex items-center gap-3 overflow-hidden border-l border-hair pl-4">

@@ -41,6 +41,7 @@ export default function RoutingPage() {
   const [newAlias, setNewAlias] = useState("");
   const [hopProvider, setHopProvider] = useState("groq");
   const [hopModel, setHopModel] = useState("");
+  const [liveModels, setLiveModels] = useState<Array<{ provider: string; id: string }>>([]);
 
   const load = () =>
     fetch("/api/routing")
@@ -53,6 +54,12 @@ export default function RoutingPage() {
 
   useEffect(() => {
     load();
+    fetch("/api/models")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { models?: Array<{ provider: string; id: string }> } | null) => {
+        if (d?.models) setLiveModels(d.models.map((m) => ({ provider: m.provider, id: m.id })));
+      })
+      .catch(() => {});
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const select = (alias: string) => {
@@ -92,7 +99,10 @@ export default function RoutingPage() {
     load();
   };
 
-  const providerModels = useMemo(() => PROVIDERS.find((p) => p.id === hopProvider)?.models ?? [], [hopProvider]);
+  const providerModels = useMemo(
+    () => liveModels.filter((m) => m.provider === hopProvider).map((m) => m.id),
+    [liveModels, hopProvider],
+  );
 
   const createAlias = async () => {
     const name = newAlias.trim();
@@ -267,7 +277,14 @@ export default function RoutingPage() {
           <div className="mt-2 flex flex-wrap items-end gap-2 border-t border-hair pt-4">
             <div className="min-w-[150px] flex-1">
               <Field label="PROVIDER">
-                <select className={inputCls} value={hopProvider} onChange={(e) => setHopProvider(e.target.value)}>
+                <select
+                  className={inputCls}
+                  value={hopProvider}
+                  onChange={(e) => {
+                    setHopProvider(e.target.value);
+                    setHopModel("");
+                  }}
+                >
                   {PROVIDERS.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
@@ -277,24 +294,32 @@ export default function RoutingPage() {
               </Field>
             </div>
             <div className="min-w-[220px] flex-[2]">
-              <Field label="MODEL">
-                <select
+              <Field
+                label="MODEL"
+                hint={
+                  providerModels.length
+                    ? `${providerModels.length} live models fetched from this provider`
+                    : "no live models yet — add / verify a key for this provider first"
+                }
+              >
+                <input
                   className={inputCls}
-                  value={hopModel || providerModels[0]?.id || ""}
+                  list="routing-live-models"
+                  value={hopModel}
                   onChange={(e) => setHopModel(e.target.value)}
-                >
-                  {providerModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}
-                    </option>
+                  placeholder={providerModels.length ? "select or type a model id" : "model id"}
+                />
+                <datalist id="routing-live-models">
+                  {providerModels.map((id) => (
+                    <option key={id} value={id} />
                   ))}
-                </select>
+                </datalist>
               </Field>
             </div>
             <Btn
               variant="primary"
               onClick={() => {
-                const model = hopModel || providerModels[0]?.id;
+                const model = hopModel.trim() || providerModels[0];
                 if (!model) return;
                 setDraft({
                   ...draft,

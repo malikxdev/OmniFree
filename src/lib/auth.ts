@@ -13,7 +13,8 @@ import { sessions, users, type User } from "@/db/schema";
  */
 
 export const SESSION_COOKIE = "omni_session";
-const SESSION_TTL_DAYS = 7;
+export const SESSION_TTL_DAYS = 30;
+export const SESSION_TTL_SECONDS = SESSION_TTL_DAYS * 86_400;
 
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("base64url");
@@ -92,8 +93,9 @@ async function createSession(userId: string): Promise<string> {
     httpOnly: true,
     sameSite: "lax",
     // The preview is served over https, but local dev is http — opt in with COOKIE_SECURE=1.
-    secure: process.env.COOKIE_SECURE === "1",
+    secure: process.env.COOKIE_SECURE === "1" || process.env.VERCEL === "1",
     path: "/",
+    maxAge: SESSION_TTL_SECONDS,
     expires: expiresAt,
   });
 

@@ -41,7 +41,7 @@ export default function KeysPage() {
   const [label, setLabel] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
-  const [verify, setVerify] = useState<{ busy: boolean; ok?: boolean; msg?: string; models?: Array<{ id: string; context: number; latencyMs: number }> }>({ busy: false });
+  const [verify, setVerify] = useState<{ busy: boolean; ok?: boolean; msg?: string; models?: Array<{ id: string }> }>({ busy: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -76,7 +76,7 @@ export default function KeysPage() {
     const r = await fetch("/api/keys", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "verify", providerId, apiKey }),
+      body: JSON.stringify({ action: "verify", providerId, apiKey, customBaseUrl: baseUrl || undefined }),
     });
     const d = await r.json();
     setVerify({ busy: false, ok: d.ok, msg: d.message, models: d.models });
@@ -379,7 +379,6 @@ export default function KeysPage() {
                       <span
                         key={m.id}
                         className="border border-hair px-1.5 py-1 font-mono text-[10px] text-dim"
-                        title={`${m.context} ctx · ${m.latencyMs}ms`}
                       >
                         {m.id}
                       </span>

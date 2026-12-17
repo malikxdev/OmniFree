@@ -6,6 +6,7 @@ import { getSessionUser, unauthorized } from "@/lib/auth";
 import { effectiveStatus } from "@/lib/gateway";
 import { encrypt, keyHint } from "@/lib/vault";
 import { PROVIDERS, providerById } from "@/lib/catalog";
+import { fetchProviderModels } from "@/lib/provider-api";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -84,23 +85,20 @@ export async function POST(req: Request) {
     if (!body.apiKey || body.apiKey.trim().length < 6) {
       return Response.json({ ok: false, error: "Key looks too short to be valid." }, { status: 400 });
     }
-    const t0 = Date.now();
-    await new Promise((r) => setTimeout(r, 120 + Math.random() * 260));
-    const latency = Date.now() - t0;
-    const formatOk =
-      (body.providerId === "google" && body.apiKey.startsWith("AIza")) ||
-      (body.providerId === "groq" && body.apiKey.startsWith("gsk_")) ||
-      (body.providerId === "openrouter" && body.apiKey.startsWith("sk-or-")) ||
-      (body.providerId === "cerebras" && body.apiKey.startsWith("csk-")) ||
-      (body.providerId === "nvidia" && body.apiKey.startsWith("nvapi-")) ||
-      body.apiKey.length >= 24;
+    const res = await fetchProviderModels(provider, body.apiKey.trim(), body.customBaseUrl || undefined);
+    if (!res.ok) {
+      return Response.json({
+        ok: false,
+        latencyMs: res.latencyMs,
+        message: res.message,
+        models: [],
+      });
+    }
     return Response.json({
-      ok: formatOk,
-      latencyMs: latency,
-      message: formatOk
-        ? `200 OK · 1 token in ${latency}ms · ${provider.models.length} models available`
-        : `401 unauthorized — expected a ${provider.keyPlaceholder} style key`,
-      models: provider.models.map((m) => ({ id: m.id, context: m.context, latencyMs: m.latencyMs })),
+      ok: true,
+      latencyMs: res.latencyMs,
+      message: `${res.message} · ${provider.name} key accepted`,
+      models: res.models.slice(0, 500).map((id) => ({ id })),
     });
   }
 

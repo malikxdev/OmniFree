@@ -107,6 +107,7 @@ export const providerKeys = pgTable(
     keyHint: text("key_hint").notNull(),
     customBaseUrl: text("custom_base_url"),
     isActive: boolean("is_active").notNull().default(true),
+    enabledModels: text("enabled_models").array(),
     priority: integer("priority").notNull().default(1),
     status: keyStatusEnum("status").notNull().default("healthy"),
     cooldownUntil: timestamp("cooldown_until", { withTimezone: true }),

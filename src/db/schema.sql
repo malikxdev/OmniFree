@@ -115,6 +115,7 @@ create table public.provider_keys (
   key_hint            text not null,          -- last 4 chars, e.g. "...9xA2"
   custom_base_url     text,
   is_active           boolean not null default true,
+  enabled_models      text[],                  -- null = all models from provider
   priority            integer not null default 1,
   status              public.provider_key_status not null default 'healthy',
   cooldown_until      timestamptz,

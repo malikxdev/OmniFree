@@ -10,11 +10,13 @@ import {
   type ProviderKey,
   type RoutingRule,
 } from "@/db/schema";
-import { DEFAULT_ALIASES, findModel, providerById, type AliasDef } from "./catalog";
+import { DEFAULT_ALIASES, providerById, type AliasDef, type ProviderDef } from "./catalog";
+import { decrypt } from "./vault";
+import { callProviderChat } from "./provider-api";
 
 /* ------------------------------------------------------------------ *
  * OmniFree Gateway request pipeline
- * auth -> cache -> alias resolve -> pool select -> failover -> stream
+ * auth -> cache -> alias resolve -> pool select -> upstream failover -> stream
  * ------------------------------------------------------------------ */
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -108,27 +110,60 @@ export function cacheKeyFor(body: Record<string, unknown>): string {
   return sha256(`${model}|${normalizeMessages(body)}|${temp}`);
 }
 
-async function cacheGet(key: string, userId: string): Promise<Record<string, unknown> | null> {
+interface CachePayload {
+  content: string;
+  provider: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+}
+
+function readCachePayload(row: Record<string, unknown>): CachePayload | null {
+  if (typeof row.content === "string") {
+    return {
+      content: row.content,
+      provider: String(row.provider ?? "cache"),
+      model: String(row.model ?? ""),
+      promptTokens: Number(row.promptTokens ?? 0) || 0,
+      completionTokens: Number(row.completionTokens ?? 0) || 0,
+    };
+  }
+  const choices = Array.isArray(row.choices) ? (row.choices as Array<Record<string, unknown>>) : [];
+  const content = ((choices[0]?.message as Record<string, unknown> | undefined)?.content as string) ?? "";
+  if (!content) return null;
+  const usage = (row.usage ?? {}) as Record<string, unknown>;
+  return {
+    content,
+    provider: String(row.provider ?? "cache"),
+    model: String(row.model ?? ""),
+    promptTokens: Number(usage.prompt_tokens ?? 0) || 0,
+    completionTokens: Number(usage.completion_tokens ?? 0) || 0,
+  };
+}
+
+async function cacheGet(key: string, userId: string): Promise<CachePayload | null> {
   const rows = await db
     .select()
     .from(responseCache)
     .where(and(eq(responseCache.cacheKey, key), eq(responseCache.userId, userId), gt(responseCache.expiresAt, new Date())))
     .limit(1);
-  return (rows[0]?.responsePayload as Record<string, unknown>) ?? null;
+  if (!rows[0]) return null;
+  return readCachePayload(rows[0].responsePayload);
 }
 
-async function cachePut(key: string, userId: string, payload: Record<string, unknown>, ttl: number) {
+async function cachePut(key: string, userId: string, payload: CachePayload, ttl: number) {
+  const expiresAt = new Date(Date.now() + ttl * 1000);
   await db
     .insert(responseCache)
     .values({
       cacheKey: key,
       userId,
-      responsePayload: payload,
-      expiresAt: new Date(Date.now() + ttl * 1000),
+      responsePayload: payload as unknown as Record<string, unknown>,
+      expiresAt,
     })
     .onConflictDoUpdate({
       target: [responseCache.cacheKey, responseCache.userId],
-      set: { responsePayload: payload, expiresAt: new Date(Date.now() + ttl * 1000) },
+      set: { responsePayload: payload as unknown as Record<string, unknown>, expiresAt },
     })
     .catch(() => {});
 }
@@ -160,85 +195,178 @@ export async function resolveRoute(model: string, userId: string) {
     };
   }
 
-  const direct = findModel(model);
-  if (!direct) return null;
-  return {
-    kind: "direct" as const,
-    requested: model,
-    strategy: "priority" as Strategy,
-    enableCache: false,
-    cacheTtl: 3600,
-    cooldownSeconds: 60,
-    chain: [{ provider_id: direct.provider.id, model_id: direct.model.id, timeout_ms: 30000 }],
-  };
+  // Accept any provider/model slug, including models discovered live from the provider.
+  const slash = model.indexOf("/");
+  if (slash > 0) {
+    const pid = model.slice(0, slash);
+    const mid = model.slice(slash + 1);
+    const provider = providerById(pid);
+    if (provider && mid) {
+      return {
+        kind: "direct" as const,
+        requested: model,
+        strategy: "priority" as Strategy,
+        enableCache: false,
+        cacheTtl: 3600,
+        cooldownSeconds: 60,
+        chain: [{ provider_id: provider.id, model_id: mid, timeout_ms: 45_000 }],
+      };
+    }
+  }
+
+  return null;
 }
 
 /* --------------------------- pool selection -------------------------- */
 
-export function effectiveStatus(k: ProviderKey): "healthy" | "cooldown" | "invalid" | "exhausted" {
+const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+
+export function effectiveDailyUsed(k: ProviderKey, now = new Date()): number {
+  if (!k.lastUsedAt) return 0;
+  return dayKey(k.lastUsedAt) === dayKey(now) ? k.dailyRequestsUsed : 0;
+}
+
+export function effectiveStatus(
+  k: ProviderKey,
+  now = new Date(),
+): "healthy" | "cooldown" | "invalid" | "exhausted" {
   if (k.status === "invalid") return "invalid";
   if (k.status === "exhausted") return "exhausted";
-  if (k.cooldownUntil && k.cooldownUntil.getTime() > Date.now()) return "cooldown";
-  return "healthy"; // cooldown window elapsed
+  if (k.cooldownUntil && k.cooldownUntil.getTime() > now.getTime()) return "cooldown";
+  if (effectiveDailyUsed(k, now) >= k.dailyRequestLimit) return "exhausted";
+  return "healthy";
+}
+
+/** All usable keys for one provider, in the order the routing strategy prefers. */
+export function orderedKeys(keys: ProviderKey[], strategy: Strategy, now = new Date()): ProviderKey[] {
+  const healthy = keys
+    .filter((k) => k.isActive && effectiveStatus(k, now) === "healthy")
+    .sort((a, b) => a.priority - b.priority);
+  if (strategy === "priority") return healthy;
+  if (strategy === "round_robin") {
+    return [...healthy].sort(
+      (a, b) => (a.lastUsedAt?.getTime() ?? 0) - (b.lastUsedAt?.getTime() ?? 0) || a.priority - b.priority,
+    );
+  }
+  if (strategy === "least_used") {
+    return [...healthy].sort(
+      (a, b) => effectiveDailyUsed(a, now) - effectiveDailyUsed(b, now) || a.priority - b.priority,
+    );
+  }
+  return [...healthy].sort(
+    (a, b) => (a.avgLatencyMs || Number.MAX_SAFE_INTEGER) - (b.avgLatencyMs || Number.MAX_SAFE_INTEGER),
+  );
 }
 
 export function pickKey(keys: ProviderKey[], strategy: Strategy): ProviderKey | null {
-  const healthy = keys
-    .filter((k) => k.isActive && effectiveStatus(k) === "healthy")
-    .sort((a, b) => a.priority - b.priority);
-  if (!healthy.length) return null;
-  if (strategy === "priority") return healthy[0];
-  if (strategy === "round_robin") {
-    const byRecency = [...healthy].sort(
-      (a, b) => (a.lastUsedAt?.getTime() ?? 0) - (b.lastUsedAt?.getTime() ?? 0),
-    );
-    return byRecency[0];
-  }
-  if (strategy === "least_used") {
-    return [...healthy].sort((a, b) => a.dailyRequestsUsed - b.dailyRequestsUsed)[0];
-  }
-  return [...healthy].sort((a, b) => a.avgLatencyMs - b.avgLatencyMs)[0];
+  return orderedKeys(keys, strategy)[0] ?? null;
 }
 
-/* ---------------------------- simulation ----------------------------- *
- * Upstream generation runs on a deterministic local stand-in that reproduces
- * the exact SSE contract — and the exact failure modes — of the real providers,
- * so auth, alias resolution, pool selection, failover, caching and telemetry
- * can be exercised without live credentials. Replace `cannedReply` + the
- * stream builder with a fetch to `provider.baseUrl` to go live.
- * -------------------------------------------------------------------- */
+/* --------------------- protocol request translation ------------------ */
 
-function cannedReply(ctx: {
-  requestedModel: string;
-  provider: string;
-  model: string;
-  keyLabel: string;
-  latency: number;
-  hops: number;
-  prompt: string;
-}): string {
-  const head = `Served by \`${ctx.provider}/${ctx.model}\` via \`${ctx.requestedModel}\``;
-  const echo = ctx.prompt.trim().slice(0, 220);
-  return [
-    `${head} — ${ctx.latency}ms, ${ctx.hops} failover hop${ctx.hops === 1 ? "" : "s"}.`,
-    ``,
-    `The request was authenticated with your \`sk-omni-\` gateway key, matched against the alias chain, and dispatched to a healthy key in the pool. Here is what the router did:`,
-    ``,
-    `1. **Auth & rate limit** — gateway key validated, RPM budget checked.`,
-    `2. **Pool selection** — \`${ctx.keyLabel}\` chosen by the alias strategy; keys in cooldown were filtered out first.`,
-    `3. **Failover armed** — any 429/5xx from this key would cool it down and re-dispatch on the next hop without dropping your connection.`,
-    `4. **Telemetry** — latency, TTFT, token counts and the hop trace were written to \`request_logs\`.`,
-    ``,
-    `Your prompt started with:`,
-    ``,
-    `> ${echo}${ctx.prompt.length > 220 ? "…" : ""}`,
-    ``,
-    `Auth, alias resolution, pool selection, failover, caching and telemetry around this response are live — upstream generation itself runs on the local simulator in this deployment.`,
-  ].join("\n");
+function textFromBlocks(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const p = part as Record<string, unknown>;
+          if (typeof p.text === "string") return p.text;
+          if (typeof p.content === "string") return p.content;
+          if (Array.isArray(p.content)) return textFromBlocks(p.content);
+          if (p.type === "tool_use" || p.type === "tool_result") return JSON.stringify(p);
+        }
+        return "";
+      })
+      .join("\n")
+      .trim();
+  }
+  return "";
 }
 
-function tokenize(text: string): string[] {
-  return text.match(/\s+|\S+/g) ?? [text];
+function openAiPayloadFromRequest(protocol: "openai" | "anthropic", body: Record<string, unknown>): Record<string, unknown> {
+  if (protocol === "openai") {
+    const rest: Record<string, unknown> = { ...body };
+    delete rest.model;
+    delete rest.stream;
+    delete rest.omni_cache;
+    return rest;
+  }
+
+  const messages: Array<{ role: string; content: string }> = [];
+  if (body.system != null) {
+    const system = textFromBlocks(body.system);
+    if (system) messages.push({ role: "system", content: system });
+  }
+  const inputMessages = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+  for (const m of inputMessages) {
+    const role = m.role === "assistant" ? "assistant" : "user";
+    messages.push({ role, content: textFromBlocks(m.content) });
+  }
+  const payload: Record<string, unknown> = { messages };
+  if (body.temperature != null) payload.temperature = body.temperature;
+  if (body.top_p != null) payload.top_p = body.top_p;
+  if (body.max_tokens != null) payload.max_tokens = body.max_tokens;
+  if (body.stop_sequences != null) payload.stop = body.stop_sequences;
+  if (Array.isArray(body.tools)) {
+    payload.tools = (body.tools as Array<Record<string, unknown>>).map((t) => ({
+      type: "function",
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.input_schema ?? { type: "object", properties: {} },
+      },
+    }));
+  }
+  const tc = body.tool_choice as Record<string, unknown> | string | undefined;
+  if (typeof tc === "string") payload.tool_choice = tc;
+  else if (tc && typeof tc === "object" && tc.name) {
+    payload.tool_choice = { type: "function", function: { name: tc.name } };
+  }
+  return payload;
+}
+
+function responsePayload(
+  protocol: "openai" | "anthropic",
+  model: string,
+  content: string,
+  promptTokens: number,
+  completionTokens: number,
+  provider: string,
+) {
+  if (protocol === "openai") {
+    return {
+      id: `chatcmpl-${randomUUID()}`,
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      system_fingerprint: `omni-${provider}`,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content },
+          finish_reason: "stop",
+          logprobs: null,
+        },
+      ],
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
+      },
+    };
+  }
+  return {
+    id: `msg_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+    type: "message",
+    role: "assistant",
+    model,
+    content: [{ type: "text", text: content }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: promptTokens, output_tokens: completionTokens },
+  };
 }
 
 /* --------------------------- main entry ------------------------------ */
@@ -289,7 +417,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     if (hit) {
       const headers = {
         "X-Omni-Cache": "HIT",
-        "X-Omni-Provider": String(hit.provider ?? "cache"),
+        "X-Omni-Provider": hit.provider || "cache",
         "X-Omni-Key-Label": "response_cache",
         "X-Omni-Latency-Ms": String(Date.now() - started),
         "X-Omni-Failover-Count": "0",
@@ -298,32 +426,53 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         userId: session.userId,
         gatewayKeyId: session.keyId,
         requestedModel,
-        routedProvider: String(hit.provider ?? "cache"),
-        routedModel: String(hit.model ?? requestedModel),
+        routedProvider: hit.provider || "cache",
+        routedModel: hit.model || requestedModel,
         keyLabel: "response_cache",
         statusCode: 200,
         latencyMs: Date.now() - started,
-        ttftMs: null,
-        promptTokens: 0,
-        completionTokens: 0,
+        ttftMs: Date.now() - started,
+        promptTokens: hit.promptTokens,
+        completionTokens: hit.completionTokens,
         failoverAttempts: 0,
         cacheHit: true,
         trace: "cache hit (exact match)",
       });
       if (body.stream === true) {
-        return sseFromCached(hit, requestedModel, headers);
+        return sseResponse(
+          buildStream({
+            protocol,
+            model: requestedModel,
+            reply: hit.content,
+            promptTokens: hit.promptTokens,
+            completionTokens: hit.completionTokens,
+          }),
+          headers,
+        );
       }
-      return new Response(JSON.stringify(hit), {
-        status: 200,
-        headers: { "content-type": "application/json", ...headers },
-      });
+      return Response.json(
+        responsePayload(protocol, requestedModel, hit.content, hit.promptTokens, hit.completionTokens, hit.provider),
+        { status: 200, headers },
+      );
     }
   }
 
-  /* ---- pool + failover ---- */
+  /* ---- pool + live upstream failover (multiple keys per provider, then next hop) ---- */
   const poolRows = await db.select().from(providerKeys).where(eq(providerKeys.userId, session.userId));
+  const upstreamPayload = openAiPayloadFromRequest(protocol, body);
   const traces: HopTrace[] = [];
-  let chosen: { hop: ChainHop; key: ProviderKey } | null = null;
+  let chosen:
+    | {
+        hop: ChainHop;
+        key: ProviderKey;
+        reply: string;
+        promptTokens: number;
+        completionTokens: number;
+        latencyMs: number;
+      }
+    | null = null;
+  let lastFailure: { status: number; message: string } | null = null;
+  const now = new Date();
 
   for (const hop of route.chain) {
     const candidates = poolRows.filter((k) => k.providerId === hop.provider_id);
@@ -331,10 +480,15 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: "—", outcome: "NO_KEY", ms: 0 });
       continue;
     }
-    const key = pickKey(candidates, route.strategy);
-    if (!key) {
+    const provider = providerById(hop.provider_id);
+    if (!provider) {
+      traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: "—", outcome: "NO_PROVIDER", ms: 0 });
+      continue;
+    }
+    const ordered = orderedKeys(candidates, route.strategy, now);
+    if (!ordered.length) {
       const worst = candidates[0];
-      const st = effectiveStatus(candidates[0]);
+      const st = effectiveStatus(worst, now);
       traces.push({
         provider: hop.provider_id,
         model: hop.model_id,
@@ -345,81 +499,138 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       continue;
     }
 
-    // Reproduce upstream behaviour: an already-degraded key fails on contact,
-    // and a healthy key occasionally trips its own rate limit.
-    const status = effectiveStatus(key);
-    const tripRateLimit = status === "healthy" && Math.random() < 0.14;
-    if (status !== "healthy" || tripRateLimit) {
-      const code = status === "invalid" ? "401" : tripRateLimit || status === "exhausted" ? "429" : "COOLDOWN";
-      const cdMs = code === "429" ? 60_000 : code === "401" ? 3_600_000 : 45_000;
-      await db
-        .update(providerKeys)
-        .set({ status: code === "401" ? "invalid" : "cooldown", cooldownUntil: new Date(Date.now() + cdMs) })
-        .where(eq(providerKeys.id, key.id))
-        .catch(() => {});
-      traces.push({ provider: hop.provider_id, model: hop.model_id, keyLabel: key.label, outcome: code, ms: 12 + Math.round(Math.random() * 30) });
-      continue;
-    }
+    let triedAny = false;
+    for (const key of ordered) {
+      if (key.enabledModels != null && !key.enabledModels.includes(hop.model_id)) {
+        traces.push({
+          provider: hop.provider_id,
+          model: hop.model_id,
+          keyLabel: key.label,
+          outcome: "MODEL_OFF",
+          ms: 0,
+        });
+        continue;
+      }
+      const apiKey = decrypt(key.encryptedApiKey);
+      if (!apiKey) {
+        traces.push({
+          provider: hop.provider_id,
+          model: hop.model_id,
+          keyLabel: key.label,
+          outcome: "BAD_KEY",
+          ms: 0,
+        });
+        continue;
+      }
+      triedAny = true;
+      const attemptStart = Date.now();
+      const result = await callProviderChat({
+        provider: provider as ProviderDef,
+        model: hop.model_id,
+        apiKey,
+        customBaseUrl: key.customBaseUrl,
+        payload: upstreamPayload,
+        timeoutMs: hop.timeout_ms > 0 ? hop.timeout_ms : 45_000,
+      });
 
-    chosen = { hop, key };
-    break;
+      if (result.ok) {
+        chosen = {
+          hop,
+          key,
+          reply: result.content,
+          promptTokens: result.promptTokens,
+          completionTokens: result.completionTokens,
+          latencyMs: result.latencyMs,
+        };
+        break;
+      }
+
+      const ms = Date.now() - attemptStart;
+      lastFailure = { status: result.status, message: result.message };
+      const update: Partial<typeof providerKeys.$inferInsert> = {};
+      let outcome = result.status ? String(result.status) : "ERR";
+      if (result.kind === "rate_limit") {
+        outcome = "429";
+        update.status = "cooldown";
+        update.cooldownUntil = new Date(Date.now() + route.cooldownSeconds * 1000);
+      } else if (result.kind === "auth") {
+        outcome = "401";
+        update.status = "invalid";
+        update.cooldownUntil = null;
+      } else if (result.kind === "server" || result.kind === "network") {
+        outcome = result.status >= 500 ? String(result.status) : "ERR";
+        update.status = "cooldown";
+        update.cooldownUntil = new Date(Date.now() + 45_000);
+      }
+      if (Object.keys(update).length) {
+        await db
+          .update(providerKeys)
+          .set(update)
+          .where(eq(providerKeys.id, key.id))
+          .catch(() => {});
+      }
+      traces.push({
+        provider: hop.provider_id,
+        model: hop.model_id,
+        keyLabel: key.label,
+        outcome,
+        ms,
+      });
+    }
+    if (chosen) break;
+    if (!triedAny) continue;
   }
 
   if (!chosen) {
     const trace = traces.map((t) => `${t.provider}/${t.model} [${t.outcome}]`).join(" -> ");
+    const errorMessage = lastFailure
+      ? `all_keys_failed: ${lastFailure.message.slice(0, 300)}`
+      : "all_keys_unavailable: every hop in the fallback chain is cooling down, invalid or has no enabled key";
     await writeLog({
       userId: session.userId,
       gatewayKeyId: session.keyId,
       requestedModel,
       routedProvider: traces.at(-1)?.provider ?? "none",
       routedModel: traces.at(-1)?.model ?? requestedModel,
-      keyLabel: null,
-      statusCode: 503,
+      keyLabel: traces.at(-1)?.keyLabel ?? null,
+      statusCode: lastFailure?.status && lastFailure.status >= 400 ? lastFailure.status : 503,
       latencyMs: Date.now() - started,
       ttftMs: null,
       promptTokens: 0,
       completionTokens: 0,
       failoverAttempts: traces.length,
       cacheHit: false,
-      errorMessage: "all_keys_unavailable: every hop in the fallback chain is cooling down or invalid",
+      errorMessage,
       trace,
     });
     return errorResponse(
       protocol,
-      503,
-      "overloaded_error",
-      `All keys in the fallback chain are unavailable. Hops: ${trace || "chain empty"}`,
+      lastFailure?.status === 429 ? 429 : 503,
+      lastFailure?.status === 429 ? "rate_limit_error" : "overloaded_error",
+      lastFailure
+        ? `All keys/hops failed — last error: ${lastFailure.message}`
+        : `All keys in the fallback chain are unavailable. Hops: ${trace || "chain empty"}`,
     );
   }
 
-  const hops = traces.length;
-  const provider = providerById(chosen.hop.provider_id);
-  const latency = Math.round(
-    (provider?.models.find((m) => m.id === chosen.hop.model_id)?.latencyMs ?? 220) * (0.85 + Math.random() * 0.4),
-  );
-  const ttft = Math.max(18, Math.round(latency * 0.42));
-  const failoverCount = hops;
-
-  const lastUser =
+  const failoverCount = traces.length;
+  const latency = chosen.latencyMs;
+  const lastText =
     Array.isArray(body.messages) && body.messages.length
-      ? [...(body.messages as Array<Record<string, unknown>>)]
-          .reverse()
-          .find((m) => m.role === "user" && typeof m.content === "string")
-      : undefined;
-  const promptText = typeof lastUser?.content === "string" ? lastUser.content : "hello";
+      ? (() => {
+          const msgs = body.messages as Array<Record<string, unknown>>;
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i].role === "user") {
+              const t = textFromBlocks(msgs[i].content);
+              if (t) return t;
+            }
+          }
+          return "";
+        })()
+      : "";
+  const promptTokens = chosen.promptTokens || Math.max(1, Math.round(lastText.length / 4));
+  const completionTokens = chosen.completionTokens || Math.max(1, Math.round(chosen.reply.length / 4));
 
-  const reply = cannedReply({
-    requestedModel,
-    provider: chosen.hop.provider_id,
-    model: chosen.hop.model_id,
-    keyLabel: chosen.key.label,
-    latency,
-    hops: failoverCount,
-    prompt: promptText,
-  });
-
-  const promptTokens = Math.max(12, Math.round(promptText.length / 3.6));
-  const completionTokens = Math.round(reply.length / 3.6);
   const trace = [
     ...traces.map((t) => `${t.provider}/${t.model} [${t.outcome}]`),
     `${chosen.hop.provider_id}/${chosen.hop.model_id} [200 · ${latency}ms]`,
@@ -434,7 +645,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     "X-Omni-Trace": trace,
   };
 
-  /* ---- telemetry (async) + pool counters ---- */
+  /* ---- telemetry + pool counters ---- */
   const logPromise = writeLog({
     userId: session.userId,
     gatewayKeyId: session.keyId,
@@ -444,7 +655,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     keyLabel: chosen.key.label,
     statusCode: 200,
     latencyMs: latency,
-    ttftMs: ttft,
+    ttftMs: latency,
     promptTokens,
     completionTokens,
     failoverAttempts: failoverCount,
@@ -454,10 +665,12 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
   const bumpPromise = db
     .update(providerKeys)
     .set({
-      dailyRequestsUsed: chosen.key.dailyRequestsUsed + 1,
+      dailyRequestsUsed: effectiveDailyUsed(chosen.key, now) + 1,
       monthlyTokensUsed: chosen.key.monthlyTokensUsed + promptTokens + completionTokens,
-      avgLatencyMs: Math.round(chosen.key.avgLatencyMs * 0.7 + latency * 0.3),
+      avgLatencyMs: chosen.key.avgLatencyMs ? Math.round(chosen.key.avgLatencyMs * 0.7 + latency * 0.3) : latency,
       lastUsedAt: new Date(),
+      status: "healthy",
+      cooldownUntil: null,
     })
     .where(eq(providerKeys.id, chosen.key.id))
     .catch(() => {});
@@ -466,7 +679,13 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     await cachePut(
       ck,
       session.userId,
-      { id: `chatcmpl-${randomUUID()}`, object: "chat.completion", model: requestedModel, created: Math.floor(Date.now() / 1000), provider: chosen.hop.provider_id, choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens } },
+      {
+        content: chosen.reply,
+        provider: chosen.hop.provider_id,
+        model: chosen.hop.model_id,
+        promptTokens,
+        completionTokens,
+      },
       route.cacheTtl,
     ).catch(() => {});
   }
@@ -476,8 +695,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     const stream = buildStream({
       protocol,
       model: requestedModel,
-      providerModel: chosen.hop.model_id,
-      reply,
+      reply: chosen.reply,
       promptTokens,
       completionTokens,
       onDone: async () => {
@@ -485,46 +703,26 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         await bumpPromise;
       },
     });
-    return new Response(stream, { status: 200, headers: { "content-type": contentType(protocol), ...headers } });
+    return sseResponse(stream, headers);
   }
 
   await logPromise;
   await bumpPromise;
 
-  const payload =
-    protocol === "openai"
-      ? {
-          id: `chatcmpl-${randomUUID()}`,
-          object: "chat.completion",
-          created: Math.floor(Date.now() / 1000),
-          model: requestedModel,
-          system_fingerprint: `omni-${chosen.hop.provider_id}`,
-          choices: [
-            { index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop", logprobs: null },
-          ],
-          usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
-        }
-      : {
-          id: `msg_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
-          type: "message",
-          role: "assistant",
-          model: requestedModel,
-          content: [{ type: "text", text: reply }],
-          stop_reason: "end_turn",
-          stop_sequence: null,
-          usage: { input_tokens: promptTokens, output_tokens: completionTokens },
-        };
-
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: { "content-type": "application/json", ...headers },
-  });
+  return Response.json(
+    responsePayload(protocol, requestedModel, chosen.reply, promptTokens, completionTokens, chosen.hop.provider_id),
+    { status: 200, headers: { "content-type": "application/json", ...headers } },
+  );
 }
 
 /* ------------------------------ helpers ------------------------------ */
 
 function contentType(protocol: "openai" | "anthropic") {
   return protocol === "openai" ? "text/event-stream; charset=utf-8" : "text/event-stream";
+}
+
+function sseResponse(stream: ReadableStream, headers: Record<string, string>): Response {
+  return new Response(stream, { status: 200, headers: { "content-type": contentType("openai"), ...headers } });
 }
 
 function errorResponse(protocol: "openai" | "anthropic", status: number, type: string, message: string): Response {
@@ -562,36 +760,19 @@ async function writeLog(row: {
   }
 }
 
-function sseFromCached(
-  hit: Record<string, unknown>,
-  model: string,
-  headers: Record<string, string>,
-): Response {
-  const content =
-    ((hit.choices as Array<{ message?: { content?: string } }>)?.[0]?.message?.content as string) ??
-    (hit.content as string) ??
-    "";
-  const stream = buildStream({
-    protocol: "openai",
-    model,
-    providerModel: model,
-    reply: content,
-    promptTokens: 0,
-    completionTokens: 0,
-  });
-  return new Response(stream, { status: 200, headers: { "content-type": contentType("openai"), ...headers } });
+function tokenize(text: string): string[] {
+  return text.match(/\s+|\S+/g) ?? [text];
 }
 
 function buildStream(opts: {
   protocol: "openai" | "anthropic";
   model: string;
-  providerModel: string;
   reply: string;
   promptTokens: number;
   completionTokens: number;
   onDone?: () => Promise<void>;
 }): ReadableStream {
-  const { protocol, model, providerModel, reply, promptTokens, completionTokens } = opts;
+  const { protocol, model, reply, promptTokens, completionTokens } = opts;
   const id = protocol === "openai" ? `chatcmpl-${randomUUID()}` : `msg_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
   const created = Math.floor(Date.now() / 1000);
   const chunks = tokenize(reply);
@@ -600,16 +781,13 @@ function buildStream(opts: {
     async start(controller) {
       const enc = new TextEncoder();
       const send = (s: string) => controller.enqueue(enc.encode(s));
-      const reduced =
-        typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-
       try {
         if (protocol === "openai") {
           send(
             `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })}\n\n`,
           );
           for (const c of chunks) {
-            if (!reduced) await sleep(14 + Math.random() * 26);
+            await sleep(4);
             send(
               `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: c }, finish_reason: null }] })}\n\n`,
             );
@@ -622,7 +800,7 @@ function buildStream(opts: {
           send(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: promptTokens, output_tokens: 0 } } })}\n\n`);
           send(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
           for (const c of chunks) {
-            if (!reduced) await sleep(14 + Math.random() * 26);
+            await sleep(4);
             send(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: c } })}\n\n`);
           }
           send(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
@@ -647,16 +825,11 @@ function buildStream(opts: {
 /* --------------------------- model listing --------------------------- */
 
 export function openAiModelList() {
-  const rows = [
-    ...DEFAULT_ALIASES.map((a) => ({
-      id: a.name,
-      object: "model" as const,
-      created: 1735689600,
-      owned_by: "omnifree",
-      metadata: { alias: true, strategy: a.strategy, chain: a.chain.map((c) => `${c.provider_id}/${c.model_id}`) },
-    })),
-  ];
-  return rows;
+  return DEFAULT_ALIASES.map((a) => ({
+    id: a.name,
+    object: "model" as const,
+    created: 1735689600,
+    owned_by: "omnifree",
+    metadata: { alias: true, strategy: a.strategy, chain: a.chain.map((c) => `${c.provider_id}/${c.model_id}`) },
+  }));
 }
-
-
