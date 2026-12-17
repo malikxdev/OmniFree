@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Save } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Btn, Field, inputCls, Led, Panel, Pill, Silk } from "@/components/ui";
+import { RoutingStrategyCard, type RankedModelRow } from "@/components/routing-strategy-card";
+import type { RoutingSettings } from "@/lib/routing/engine";
 
 interface ModelRow {
   id: string;
@@ -17,6 +19,8 @@ export default function RoutingPage() {
   const [models, setModels] = useState<ModelRow[]>([]);
   const [defaultModel, setDefaultModel] = useState("");
   const [savedDefault, setSavedDefault] = useState<string | null>(null);
+  const [routingSettings, setRoutingSettings] = useState<RoutingSettings | null>(null);
+  const [rankedModels, setRankedModels] = useState<RankedModelRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -29,6 +33,15 @@ export default function RoutingPage() {
       const modelsData = modelsRes.ok ? await modelsRes.json() : { models: [] };
       const routingData = routingRes.ok ? await routingRes.json() : { defaultModel: null };
       setModels(modelsData.models ?? []);
+      if (routingData.active_strategy) {
+        setRoutingSettings({
+          active_strategy: routingData.active_strategy,
+          weights: routingData.weights,
+          manual_order: routingData.manual_order ?? [],
+          decision_rules: routingData.decision_rules,
+        });
+      }
+      setRankedModels(Array.isArray(routingData.models) ? routingData.models : []);
       const current = routingData.defaultModel ?? "";
       setSavedDefault(current || null);
       setDefaultModel(current);
@@ -98,6 +111,8 @@ export default function RoutingPage() {
       />
 
       {error && <p className="mb-4 font-mono text-[11px] text-fault">{error}</p>}
+
+      <RoutingStrategyCard initialSettings={routingSettings} initialModels={rankedModels} loading={loading} />
 
       <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
         <Panel title="SET DEFAULT MODEL" meta={<Silk className="text-ghost">USED WHEN MODEL = DEFAULT</Silk>} bodyClass="p-4">

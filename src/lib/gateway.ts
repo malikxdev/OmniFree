@@ -21,12 +21,21 @@ import {
   type UpstreamFailure,
 } from "./provider-api";
 import {
+  defaultIntelligenceScore,
+  rankModels,
+  type RoutingSettings,
+} from "./routing/engine";
+import {
+  ensureMetricsForCandidates,
+  getRoutingSettings,
+  updateModelMetric,
+} from "./routing/service";
+import {
   VIRTUAL_MODELS,
+  classifyModel as classifyModelTrait,
   isVirtualModel,
   nextCooldownMs,
-  rankVirtualCandidates,
   resetKeyFailures,
-  type VirtualCandidate,
 } from "./router/engine";
 
 /* ------------------------------------------------------------------ *
@@ -352,18 +361,30 @@ function hasVisionInput(body: Record<string, unknown>): boolean {
   return false;
 }
 
-async function buildVirtualRoute(mode: string, userId: string, body: Record<string, unknown>) {
-  const pool = await repairProviderKeys(userId);
+interface RoutingCandidate {
+  providerId: string;
+  modelId: string;
+  keyIds: string[];
+  priority: number;
+  avgLatencyMs: number;
+  detail?: ModelDetail;
+}
+
+async function collectStrategyCandidates(
+  userId: string,
+  keys: ProviderKey[],
+  mode?: string,
+): Promise<RoutingCandidate[]> {
   const now = new Date();
-  const active = pool.filter((k) => k.isActive);
-  const candidates = new Map<string, VirtualCandidate & { latencySum: number; latencyN: number }>();
+  const active = keys.filter((k) => k.isActive);
+  const map = new Map<string, RoutingCandidate & { latencySum: number; latencyN: number }>();
 
   await Promise.all(
     active.map(async (k) => {
       const provider = providerById(k.providerId);
       if (!provider) return;
-      let modelIds: string[];
-      let detailMap = new Map<string, ModelDetail>();
+      let modelIds: string[] = [];
+      const details = new Map<string, ModelDetail>();
       if (k.enabledModels != null) {
         modelIds = [...new Set(k.enabledModels.map((m) => normalizeModelId(m)).filter((m): m is string => Boolean(m)))];
       } else {
@@ -372,29 +393,27 @@ async function buildVirtualRoute(mode: string, userId: string, body: Record<stri
         const res = await fetchProviderModelsCached(`${userId}:${provider.id}:${k.id}`, provider, apiKey, k.customBaseUrl);
         if (!res.ok) return;
         modelIds = res.models;
-        detailMap = new Map(res.details.map((d) => [d.id, d]));
+        for (const d of res.details) details.set(d.id, d);
       }
-      const healthy = effectiveStatus(k, now) === "healthy";
       for (const modelId of modelIds) {
+        const detail = details.get(modelId);
+        if (!classifyModelTrait(modelId, detail).chat) continue;
         const mapKey = `${provider.id}\u0000${modelId}`;
-        let cand = candidates.get(mapKey);
+        let cand = map.get(mapKey);
         if (!cand) {
           cand = {
             providerId: provider.id,
-            provider,
             modelId,
-            detail: detailMap.get(modelId),
             keyIds: [],
-            healthyKeyIds: [],
             priority: k.priority,
             avgLatencyMs: 0,
+            detail,
             latencySum: 0,
             latencyN: 0,
           };
-          candidates.set(mapKey, cand);
+          map.set(mapKey, cand);
         }
         cand.keyIds.push(k.id);
-        if (healthy) cand.healthyKeyIds.push(k.id);
         cand.priority = Math.min(cand.priority, k.priority);
         if (k.avgLatencyMs > 0) {
           cand.latencySum += k.avgLatencyMs;
@@ -405,34 +424,89 @@ async function buildVirtualRoute(mode: string, userId: string, body: Record<stri
     }),
   );
 
-  const ranked = rankVirtualCandidates([...candidates.values()], mode as never, {
-    wantsTools: Array.isArray(body.tools) && body.tools.length > 0,
-    wantsVision: hasVisionInput(body),
+  let list: RoutingCandidate[] = [...map.values()].map(({ latencySum: _s, latencyN: _n, ...c }) => c);
+  if (mode === "auto:free") {
+    const free = list.filter((c) => {
+      const trait = classifyModelTrait(c.modelId, c.detail);
+      const provider = providerById(c.providerId);
+      return trait.free || provider?.keyless === true || /free/i.test(provider?.freeTier ?? "");
+    });
+    if (free.length) list = free;
+  }
+  return list;
+}
+
+/** Rank enabled provider/model candidates with the user's active routing strategy. */
+async function rankStrategyCandidates(
+  userId: string,
+  candidates: RoutingCandidate[],
+  settings: RoutingSettings,
+  body: Record<string, unknown>,
+) {
+  const metrics = await ensureMetricsForCandidates(
+    userId,
+    candidates.map((c) => ({
+      providerId: c.providerId,
+      modelId: c.modelId,
+      detail: c.detail,
+      avgLatencyMs: c.avgLatencyMs,
+    })),
+  );
+  const byKey = new Map(candidates.map((c) => [`${c.providerId}\u0000${c.modelId}`, c]));
+  const rankable = candidates.map((c) => {
+    const m = metrics.get(`${c.providerId}\u0000${c.modelId}`);
+    return {
+      id: c.modelId,
+      provider: c.providerId,
+      slug: `${c.providerId}/${c.modelId}`,
+      name: c.detail?.name?.trim() || c.modelId,
+      is_enabled: true,
+      reliability_score: m?.reliabilityScore ?? 100,
+      speed_score: m?.speedScore ?? 50,
+      intelligence_score: m?.intelligenceScore ?? defaultIntelligenceScore(c.modelId),
+      manual_rank: m?.manualRank ?? 0,
+    };
   });
+  return rankModels(rankable, settings, body)
+    .map((r) => ({ ranked: r, candidate: byKey.get(`${r.provider}\u0000${r.id}`) }))
+    .filter((x): x is { ranked: (typeof x)["ranked"]; candidate: RoutingCandidate } => Boolean(x.candidate));
+}
+
+async function buildStrategyRoute(
+  requested: string,
+  userId: string,
+  settings: RoutingSettings,
+  body: Record<string, unknown>,
+  mode?: string,
+) {
+  const pool = await repairProviderKeys(userId);
+  const candidates = await collectStrategyCandidates(userId, pool, mode);
+  if (!candidates.length) return null;
+  const ranked = await rankStrategyCandidates(userId, candidates, settings, body);
   if (!ranked.length) return null;
 
   return {
-    requested: mode,
-    modelId: mode,
+    requested,
+    modelId: requested,
     restrictProvider: null as string | null,
-    virtual: true,
+    virtual: isVirtualModel(requested),
     strategy: "priority" as Strategy,
     enableCache: false,
     cacheTtl: 3600,
     cooldownSeconds: 60,
-    chain: ranked.map((r) => ({
-      provider_id: r.providerId,
-      model_id: r.modelId,
-      timeout_ms: providerById(r.providerId)?.timeoutMs ?? 45_000,
-      key_ids: r.keyIds,
+    chain: ranked.map(({ ranked: r, candidate }) => ({
+      provider_id: r.provider,
+      model_id: r.id,
+      timeout_ms: providerById(r.provider)?.timeoutMs ?? 45_000,
+      key_ids: candidate.keyIds,
     })) as ChainHop[],
   };
 }
 
 /**
- * Resolve a request to concrete provider hops:
- *  - missing model / "default" -> the user's configured default model
- *  - virtual models (auto, auto:free, auto:fast, auto:reasoning) -> scored healthy candidates
+ * Resolve a request to concrete provider hops, ranked by the saved routing strategy:
+ *  - missing model / "default" -> enabled models ranked by the active strategy
+ *  - virtual models (auto, auto:free, auto:fast, auto:reasoning) -> same live ranking
  *  - bare model id -> every provider that offers that same model (selected/fetched)
  *  - provider/model slug -> that provider only (still fails over across its keys)
  */
@@ -441,20 +515,21 @@ export async function resolveRoute(modelInput: string | null, userId: string, bo
   const normalizedRaw = rawInput ? normalizeModelId(rawInput) : null;
   if (rawInput && !normalizedRaw) return null;
   const raw = normalizedRaw ?? "";
+  const settings = await getRoutingSettings(userId);
 
   if (!raw || raw === "default") {
     const def = await ensureDefaultModel(userId);
     if (!def) return null;
-    return buildSpecificRoute(raw || "default", def, null, userId);
+    return buildStrategyRoute(raw || "default", userId, settings, body, "default");
   }
   if (isVirtualModel(raw)) {
-    return buildVirtualRoute(raw, userId, body);
+    return buildStrategyRoute(raw, userId, settings, body, raw);
   }
   if (raw.startsWith("auto/")) {
     // Legacy alias syntax (auto/free) maps onto the documented virtual routes.
     const suffix = raw.slice("auto/".length);
     const mapped = ["free", "fast", "reasoning"].includes(suffix) ? `auto:${suffix}` : "auto";
-    return buildVirtualRoute(mapped, userId, body);
+    return buildStrategyRoute(mapped, userId, settings, body, mapped);
   }
 
   let modelId = raw;
@@ -469,7 +544,7 @@ export async function resolveRoute(modelInput: string | null, userId: string, bo
     }
   }
   if (!normalizeModelId(modelId) || normalizeModelId(modelId) !== modelId) return null;
-  return buildSpecificRoute(raw, modelId, restrictProvider, userId);
+  return buildSpecificRoute(raw, modelId, restrictProvider, userId, settings, body);
 }
 
 async function buildSpecificRoute(
@@ -477,6 +552,8 @@ async function buildSpecificRoute(
   modelId: string,
   restrictProvider: string | null,
   userId: string,
+  settings: RoutingSettings,
+  body: Record<string, unknown>,
 ) {
   const pool = await repairProviderKeys(userId);
   const active = pool.filter((k) => k.isActive && (!restrictProvider || k.providerId === restrictProvider));
@@ -502,8 +579,23 @@ async function buildSpecificRoute(
       g.key_ids.push(k.id);
     }
   }
-  const ordered = [...groups.values()].sort((a, b) => a.priority - b.priority || a.created - b.created);
+  let ordered = [...groups.values()].sort((a, b) => a.priority - b.priority || a.created - b.created);
   if (!ordered.length) return null;
+
+  if (ordered.length > 1) {
+    const candidates: RoutingCandidate[] = ordered.map((g) => ({
+      providerId: g.provider_id,
+      modelId,
+      keyIds: g.key_ids,
+      priority: g.priority,
+      avgLatencyMs: 0,
+    }));
+    const ranked = await rankStrategyCandidates(userId, candidates, settings, body);
+    const position = new Map(ranked.map((r, i) => [r.ranked.provider, i]));
+    ordered = [...ordered].sort(
+      (a, b) => (position.get(a.provider_id) ?? Number.MAX_SAFE_INTEGER) - (position.get(b.provider_id) ?? Number.MAX_SAFE_INTEGER),
+    );
+  }
 
   return {
     requested,
@@ -1294,6 +1386,11 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       message: result.message,
       retryAfterMs: result.retryAfterMs,
     };
+    await updateModelMetric(session.userId, hop.provider_id, hop.model_id, {
+      success: false,
+      latencyMs: ms,
+      status: result.status || 0,
+    }).catch(() => {});
     let outcome = result.status ? String(result.status) : "ERR";
     const retryable =
       result.kind === "rate_limit" ||
@@ -1390,6 +1487,11 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
         const result = await callProviderChatStream(callBase);
         if (result.ok) {
           resetKeyFailures(key.id);
+          await updateModelMetric(session.userId, hop.provider_id, hop.model_id, {
+            success: true,
+            latencyMs: result.latencyMs,
+            status: 200,
+          }).catch(() => {});
           if (result.mode === "stream" && result.stream) {
             chosen = {
               hop,
@@ -1411,6 +1513,11 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       const result = await callProviderChat(callBase);
       if (result.ok) {
         resetKeyFailures(key.id);
+        await updateModelMetric(session.userId, hop.provider_id, hop.model_id, {
+          success: true,
+          latencyMs: result.latencyMs,
+          status: 200,
+        }).catch(() => {});
         chosen = {
           hop,
           key,

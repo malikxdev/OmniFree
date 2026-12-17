@@ -219,9 +219,53 @@ export const responseCache = pgTable(
   (t) => [primaryKey({ columns: [t.cacheKey, t.userId] })],
 );
 
+/** Per-user routing strategy configuration (one row per user). */
+export const routingSettings = pgTable("routing_settings", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  activeStrategy: text("active_strategy").notNull().default("balanced"),
+  weights: jsonb("weights")
+    .$type<{ reliability: number; speed: number; intelligence: number }>()
+    .notNull()
+    .default(sql`'{"reliability":50,"speed":25,"intelligence":25}'::jsonb`),
+  manualOrder: jsonb("manual_order").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  decisionRules: jsonb("decision_rules")
+    .$type<{ simple_model_id: string; complex_model_id: string; token_threshold: number }>()
+    .notNull()
+    .default(sql`'{"simple_model_id":"","complex_model_id":"","token_threshold":200}'::jsonb`),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Live per-model routing metrics/scores (enabled models are synced from provider keys). */
+export const modelMetrics = pgTable(
+  "model_metrics",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    id: text("id").notNull(),
+    name: text("name").notNull(),
+    provider: text("provider").notNull(),
+    isEnabled: boolean("is_enabled").notNull().default(true),
+    reliabilityScore: integer("reliability_score").notNull().default(100),
+    speedScore: integer("speed_score").notNull().default(50),
+    intelligenceScore: integer("intelligence_score").notNull().default(50),
+    manualRank: integer("manual_rank").notNull().default(0),
+    avgLatencyMs: integer("avg_latency_ms").notNull().default(0),
+    samples: integer("samples").notNull().default(0),
+    successCount: integer("success_count").notNull().default(0),
+    failureCount: integer("failure_count").notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.provider, t.id] })],
+);
+
 export type User = typeof users.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type ProviderKey = typeof providerKeys.$inferSelect;
 export type GatewayKey = typeof gatewayKeys.$inferSelect;
 export type RoutingRule = typeof routingRules.$inferSelect;
 export type RequestLog = typeof requestLogs.$inferSelect;
+export type RoutingSettingsRow = typeof routingSettings.$inferSelect;
+export type ModelMetricRow = typeof modelMetrics.$inferSelect;
