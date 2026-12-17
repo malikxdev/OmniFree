@@ -278,7 +278,7 @@ export default function DashboardPage() {
                         <td className="px-3 py-2.5">
                           <span
                             className={`font-mono text-[11px] ${
-                              l.requestedModel.startsWith("auto/") ? "text-led" : "text-ink"
+                              l.requestedModel === "default" ? "text-led" : "text-ink"
                             }`}
                           >
                             {l.requestedModel}

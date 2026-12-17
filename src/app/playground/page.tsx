@@ -27,16 +27,10 @@ interface Msg {
   content: string;
 }
 
-interface AliasOption {
-  id: string;
-  label: string;
-  strategy?: string;
-}
-
 export default function PlaygroundPage() {
   const [protocol, setProtocol] = useState<"openai" | "anthropic">("openai");
-  const [model, setModel] = useState("auto/fastest");
-  const [aliases, setAliases] = useState<AliasOption[]>([]);
+  const [model, setModel] = useState("default");
+  const [defaultModel, setDefaultModel] = useState<string | null>(null);
   const [models, setModels] = useState<Array<{ slug: string; providerName: string; id: string }>>([]);
   const [system, setSystem] = useState("You are a concise assistant running behind the OmniFree Gateway.");
   const [temperature, setTemperature] = useState(0.7);
@@ -60,12 +54,24 @@ export default function PlaygroundPage() {
   useEffect(() => setMounted(true), []);
 
   useEffect(() => {
-    fetch("/api/models")
-      .then((r) => r.json())
-      .then((d) => {
-        setAliases(d.aliases.map((a: { id: string; label: string; strategy?: string }) => ({ id: a.id, label: a.label, strategy: a.strategy })));
-        setModels(d.models.map((m: { slug: string; providerName: string; id: string }) => ({ slug: m.slug, providerName: m.providerName, id: m.id })));
-      })
+    Promise.all([
+      fetch("/api/models").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/routing").then((r) => (r.ok ? r.json() : null)),
+    ])
+      .then(
+        ([m, r]: [
+          { models?: Array<{ slug: string; providerName: string; id: string; selected: boolean }> } | null,
+          { defaultModel?: string | null } | null,
+        ]) => {
+          const live = (m?.models ?? [])
+            .filter((x) => x.selected)
+            .map((x) => ({ slug: x.slug, providerName: x.providerName, id: x.id }));
+          setModels(live);
+          const def = r?.defaultModel ?? null;
+          setDefaultModel(def);
+          if (!def && live.length) setModel(live[0].slug);
+        },
+      )
       .catch(() => {});
 
     fetch("/api/gateway-keys")
@@ -267,16 +273,14 @@ export default function PlaygroundPage() {
         <div className="flex flex-col gap-4">
           <Panel title="REQUEST CONFIG" meta={<Silk className="text-ghost">{protocol.toUpperCase()}</Silk>} bodyClass="p-4">
             <div className="grid gap-4 md:grid-cols-2">
-              <Field label="MODEL / ALIAS">
+              <Field label="MODEL" hint={defaultModel ? `default → ${defaultModel}` : "no default set yet"}>
                 <select className={inputCls} value={model} onChange={(e) => setModel(e.target.value)}>
-                  <optgroup label="Virtual aliases">
-                    {aliases.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.id} — {a.label}
-                      </option>
-                    ))}
+                  <optgroup label="Default route">
+                    <option value="default">
+                      default — {defaultModel ?? "not set (choose on Default Model page)"}
+                    </option>
                   </optgroup>
-                  <optgroup label="Direct provider models">
+                  <optgroup label="Enabled provider models">
                     {models.map((m) => (
                       <option key={m.slug} value={m.slug}>
                         {m.slug}
@@ -382,8 +386,8 @@ export default function PlaygroundPage() {
                 <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
                   <Silk>NO TRAFFIC YET</Silk>
                   <p className="max-w-sm font-mono text-[11px] leading-relaxed text-ghost">
-                    send a message — it authenticates against your sk-omni key, resolves the alias, picks a healthy
-                    key and streams tokens back with X-Omni-* headers.
+                    send a message — it authenticates against your sk-omni key, resolves the default/model,
+                    picks a healthy key and streams tokens back with X-Omni-* headers.
                   </p>
                 </div>
               )}

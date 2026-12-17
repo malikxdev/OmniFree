@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Bar, Btn, CopyBtn, Field, inputCls, Led, Panel, Pill, Silk, type Tone } from "@/components/ui";
 import { fmtCompact, timeAgo } from "@/lib/format";
@@ -44,6 +44,16 @@ export default function KeysPage() {
   const [verify, setVerify] = useState<{ busy: boolean; ok?: boolean; msg?: string; models?: Array<{ id: string }> }>({ busy: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+
+  const toggleGroup = (id: string) => {
+    setOpenGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const load = useCallback(() => {
     fetch("/api/keys")
@@ -151,22 +161,43 @@ export default function KeysPage() {
       <div className="flex flex-col gap-4">
         {grouped
           .filter((g) => g.keys.length > 0)
-          .map((g) => (
-            <Panel
-              key={g.provider.id}
-              title={`${g.provider.name.toUpperCase()} · ${g.keys.length} KEY${g.keys.length > 1 ? "S" : ""}`}
-              meta={
-                <span className="flex items-center gap-3">
-                  <Silk className="text-ghost">{g.provider.baseUrl.replace(/^https?:\/\//, "")}</Silk>
-                  <Btn className="h-6 px-2" onClick={() => { setProviderId(g.provider.id); setModal(true); }}>
+          .map((g) => {
+            const isOpen = openGroups.has(g.provider.id);
+            return (
+              <section key={g.provider.id} className="panel-face border border-hair">
+                <header className="flex min-h-[38px] flex-wrap items-center justify-between gap-3 border-b border-hair px-4 py-2">
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(g.provider.id)}
+                    aria-expanded={isOpen}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    {isOpen ? (
+                      <ChevronDown size={15} className="shrink-0 text-dim" />
+                    ) : (
+                      <ChevronRight size={15} className="shrink-0 text-dim" />
+                    )}
+                    <span className="h-2.5 w-px bg-hair2" />
+                    <Silk>
+                      {g.provider.name.toUpperCase()} · {g.keys.length} KEY{g.keys.length > 1 ? "S" : ""}
+                    </Silk>
+                    <Silk className="ml-auto text-ghost">
+                      {g.provider.baseUrl.replace(/^https?:\/\//, "")}
+                    </Silk>
+                  </button>
+                  <Btn
+                    className="h-6 px-2"
+                    onClick={() => {
+                      setProviderId(g.provider.id);
+                      setModal(true);
+                    }}
+                  >
                     <Plus size={11} /> add
                   </Btn>
-                </span>
-              }
-              bodyClass="p-0"
-            >
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[860px] border-collapse text-left">
+                </header>
+                {isOpen && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[860px] border-collapse text-left">
                   <thead>
                     <tr className="border-b border-hair">
                       {["", "LABEL", "SECRET", "PRIORITY", "DAILY QUOTA", "TOKENS/MO", "AVG", "LAST USED", "ACTIONS"].map(
@@ -267,8 +298,10 @@ export default function KeysPage() {
                   </tbody>
                 </table>
               </div>
-            </Panel>
-          ))}
+                )}
+              </section>
+            );
+          })}
 
         {emptyProviders.length > 0 && (
           <Panel title="ADD MORE QUOTA" meta={<Silk className="text-ghost">NO KEYS YET</Silk>} bodyClass="p-4">

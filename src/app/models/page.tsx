@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Plus, Search, X } from "lucide-react";
 import { PageHead, Shell } from "@/components/shell";
 import { Btn, CopyBtn, inputCls, Led, Panel, Pill, Silk } from "@/components/ui";
 
@@ -31,17 +31,9 @@ interface ModelRow {
   selected: boolean;
 }
 
-interface AliasRow {
-  id: string;
-  label: string;
-  strategy?: string;
-  chain: string[];
-}
-
 interface Payload {
   apis: ApiRow[];
   models: ModelRow[];
-  aliases: AliasRow[];
 }
 
 export default function ModelsPage() {
@@ -50,15 +42,16 @@ export default function ModelsPage() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [newModel, setNewModel] = useState<Record<string, string>>({});
 
-  useEffect(() => {
+  const load = () =>
     fetch("/api/models")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: Payload | null) => {
-        setData(d);
-        if (d?.apis?.length) setExpanded(new Set([d.apis[0].id]));
-      })
+      .then((d: Payload | null) => setData(d))
       .catch(() => {});
+
+  useEffect(() => {
+    load();
   }, []);
 
   const selectedKeys = useMemo(() => {
@@ -67,20 +60,33 @@ export default function ModelsPage() {
     return set;
   }, [data]);
 
-  const filteredApis = useMemo(() => {
+  const needle = q.trim().toLowerCase();
+
+  const visibleApis = useMemo(() => {
     if (!data) return [];
-    const needle = q.trim().toLowerCase();
-    if (!needle) return data.apis;
-    return data.apis.filter(
-      (a) =>
-        a.providerName.toLowerCase().includes(needle) ||
-        a.providerShort.toLowerCase().includes(needle) ||
-        a.label.toLowerCase().includes(needle) ||
-        a.keyHint.toLowerCase().includes(needle) ||
-        (a.customBaseUrl ?? "").toLowerCase().includes(needle) ||
-        a.models.some((m) => m.toLowerCase().includes(needle)),
-    );
-  }, [data, q]);
+    return data.apis
+      .map((api) => {
+        const metaMatch =
+          !needle ||
+          api.providerName.toLowerCase().includes(needle) ||
+          api.providerId.toLowerCase().includes(needle) ||
+          api.providerShort.toLowerCase().includes(needle) ||
+          api.label.toLowerCase().includes(needle) ||
+          api.keyHint.toLowerCase().includes(needle) ||
+          (api.customBaseUrl ?? "").toLowerCase().includes(needle);
+        const matchedModels = needle
+          ? api.models.filter(
+              (m) =>
+                m.toLowerCase().includes(needle) ||
+                `${api.providerId}/${m}`.toLowerCase().includes(needle),
+            )
+          : api.models;
+        const show = !needle || metaMatch || matchedModels.length > 0;
+        const models = needle && matchedModels.length > 0 ? matchedModels : api.models;
+        return { api, show, models, matched: needle ? matchedModels.length > 0 : false, metaMatch };
+      })
+      .filter((x) => x.show);
+  }, [data, needle]);
 
   const selectedCount = useMemo(() => (data ? data.models.filter((m) => m.selected).length : 0), [data]);
 
@@ -144,6 +150,31 @@ export default function ModelsPage() {
     void saveSelection(providerId, select ? allIds : []);
   };
 
+  const addCustomModel = async (providerId: string) => {
+    const modelId = (newModel[providerId] ?? "").trim();
+    if (!modelId) return;
+    setBusy(providerId);
+    setError(null);
+    try {
+      const r = await fetch("/api/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "addModel", providerId, modelId }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setError(d.error ?? "Could not add custom model.");
+        return;
+      }
+      setNewModel((prev) => ({ ...prev, [providerId]: "" }));
+      await load();
+    } catch {
+      setError("Network error while adding custom model.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <Shell>
       <PageHead
@@ -166,8 +197,9 @@ export default function ModelsPage() {
             <Search size={13} />
           </span>
           <input
+            type="search"
             className={`${inputCls} pl-9`}
-            placeholder="search API, provider, key label or model…"
+            placeholder="search model, API, provider or key label…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -187,8 +219,8 @@ export default function ModelsPage() {
       {error && <p className="mb-4 font-mono text-[11px] text-fault">{error}</p>}
 
       <div className="mb-4 flex flex-col gap-3">
-        {filteredApis.map((api) => {
-          const isOpen = expanded.has(api.id);
+        {visibleApis.map(({ api, models: shownModels, matched, metaMatch }) => {
+          const isOpen = expanded.has(api.id) || (needle.length > 0 && (matched || metaMatch));
           const providerModels = data?.models.filter((m) => m.provider === api.providerId) ?? [];
           const enabledForProvider = providerModels.filter((m) => m.selected).length;
           const pending = busy === api.providerId;
@@ -231,14 +263,36 @@ export default function ModelsPage() {
                     <div className="px-4 py-4">
                       <p className="font-mono text-[11px] break-words text-fault">{api.message}</p>
                       <p className="mt-2 font-mono text-[10px] text-ghost">
-                        Check the API key / base URL on the Key Pool page and try again.
+                        Check the API key / base URL on the Key Pool page, or add the model manually below.
                       </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <input
+                          className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
+                          placeholder="custom model id (e.g. mimo-v2.6-flash:sale)"
+                          value={newModel[api.providerId] ?? ""}
+                          onChange={(e) =>
+                            setNewModel((prev) => ({ ...prev, [api.providerId]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void addCustomModel(api.providerId);
+                          }}
+                        />
+                        <Btn
+                          variant="primary"
+                          className="h-8"
+                          onClick={() => void addCustomModel(api.providerId)}
+                          disabled={pending || !(newModel[api.providerId] ?? "").trim()}
+                        >
+                          <Plus size={12} /> Add custom model
+                        </Btn>
+                      </div>
                     </div>
                   ) : (
                     <>
                       <div className="flex flex-wrap items-center gap-2 border-b border-hair bg-well px-4 py-2.5">
                         <Silk className="text-ghost">
-                          ALL MODELS FROM THIS API · {api.models.length} · {enabledForProvider} ENABLED
+                          {needle ? "MATCHING MODELS" : "ALL MODELS FROM THIS API"} · {shownModels.length} ·{" "}
+                          {enabledForProvider} ENABLED
                         </Silk>
                         <span className="font-mono text-[10px] text-ghost">
                           fetched in {api.latencyMs}ms
@@ -261,7 +315,7 @@ export default function ModelsPage() {
                         </div>
                       </div>
                       <div className="grid gap-2 p-4 sm:grid-cols-2 xl:grid-cols-3">
-                        {api.models.map((modelId) => {
+                        {shownModels.map((modelId) => {
                           const slug = `${api.providerId}/${modelId}`;
                           const checked = selectedKeys.has(slug);
                           return (
@@ -284,6 +338,31 @@ export default function ModelsPage() {
                             </div>
                           );
                         })}
+                        {shownModels.length === 0 && (
+                          <p className="font-mono text-[11px] text-ghost">no models match this API.</p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 border-t border-hair px-4 py-3">
+                        <Silk className="text-ghost">ADD CUSTOM MODEL</Silk>
+                        <input
+                          className={`${inputCls} h-8 min-w-[220px] flex-1 font-mono text-[11px]`}
+                          placeholder="model id not listed above (e.g. mimo-v2.6-flash:sale)"
+                          value={newModel[api.providerId] ?? ""}
+                          onChange={(e) =>
+                            setNewModel((prev) => ({ ...prev, [api.providerId]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void addCustomModel(api.providerId);
+                          }}
+                        />
+                        <Btn
+                          variant="primary"
+                          className="h-8"
+                          onClick={() => void addCustomModel(api.providerId)}
+                          disabled={pending || !(newModel[api.providerId] ?? "").trim()}
+                        >
+                          <Plus size={12} /> Add
+                        </Btn>
                       </div>
                     </>
                   )}
@@ -306,7 +385,7 @@ export default function ModelsPage() {
           </Panel>
         )}
 
-        {data && data.apis.length > 0 && filteredApis.length === 0 && (
+        {data && data.apis.length > 0 && visibleApis.length === 0 && (
           <Panel title="NO MATCH" meta={<Silk className="text-ghost">SEARCH</Silk>} bodyClass="p-5">
             <p className="font-mono text-[11px] text-ghost">No API or model matches “{q}”.</p>
           </Panel>
@@ -320,35 +399,6 @@ export default function ModelsPage() {
           </Panel>
         )}
       </div>
-
-      {data && data.aliases.length > 0 && (
-        <Panel
-          title="VIRTUAL ALIASES"
-          meta={<Silk className="text-ghost">RESOLVED AT REQUEST TIME</Silk>}
-          bodyClass="p-0"
-        >
-          <div className="divide-y divide-hair">
-            {data.aliases.map((a) => (
-              <div key={a.id} className="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3 hover:bg-bezel">
-                <div className="w-40 shrink-0">
-                  <div className="font-mono text-[13px] text-led">{a.id}</div>
-                  <div className="silk mt-1 text-ghost">{a.label} · {a.strategy?.replace("_", "-")}</div>
-                </div>
-                <div className="min-w-0 flex-1 font-mono text-[11px] break-all text-dim">
-                  {a.chain.map((c, i) => (
-                    <span key={`${c}-${i}`}>
-                      {i > 0 && <span className="mx-1.5 text-ghost">→</span>}
-                      <span className={i === 0 ? "text-ink" : ""}>{c}</span>
-                    </span>
-                  ))}
-                </div>
-                <Pill tone="green">{a.chain.length} hops</Pill>
-                <CopyBtn text={a.id} />
-              </div>
-            ))}
-          </div>
-        </Panel>
-      )}
     </Shell>
   );
 }

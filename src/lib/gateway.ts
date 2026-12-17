@@ -8,15 +8,14 @@ import {
   responseCache,
   routingRules,
   type ProviderKey,
-  type RoutingRule,
 } from "@/db/schema";
-import { DEFAULT_ALIASES, providerById, type AliasDef, type ProviderDef } from "./catalog";
+import { providerById, type ProviderDef } from "./catalog";
 import { decrypt } from "./vault";
-import { callProviderChat } from "./provider-api";
+import { callProviderChat, fetchProviderModelsCached } from "./provider-api";
 
 /* ------------------------------------------------------------------ *
  * OmniFree Gateway request pipeline
- * auth -> cache -> alias resolve -> pool select -> upstream failover -> stream
+ * auth -> resolve default/model -> cache -> pool select -> upstream failover -> stream
  * ------------------------------------------------------------------ */
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -170,51 +169,91 @@ async function cachePut(key: string, userId: string, payload: CachePayload, ttl:
 
 /* --------------------------- route resolution ------------------------ */
 
-function aliasChain(alias: AliasDef | RoutingRule | undefined): ChainHop[] {
-  if (!alias) return [];
-  const chain = "fallbackChain" in alias ? alias.fallbackChain : alias.chain;
-  return (chain ?? []) as ChainHop[];
+async function keySupportsModel(userId: string, key: ProviderKey, modelId: string): Promise<boolean> {
+  // Explicit allowlist wins (also holds manually added custom models).
+  if (key.enabledModels != null) return key.enabledModels.includes(modelId);
+  // null = all models allowed: try the key even if discovery is temporarily down.
+  const provider = providerById(key.providerId);
+  if (!provider) return false;
+  const apiKey = decrypt(key.encryptedApiKey);
+  if (!apiKey) return false;
+  const res = await fetchProviderModelsCached(`${userId}:${provider.id}:${key.id}`, provider, apiKey, key.customBaseUrl);
+  return !res.ok || res.models.includes(modelId);
 }
 
-export async function resolveRoute(model: string, userId: string) {
-  const rules = await db.select().from(routingRules).where(eq(routingRules.userId, userId));
-  const rule = rules.find((r) => r.aliasName === model);
+export async function getDefaultModel(userId: string): Promise<string | null> {
+  const rows = await db
+    .select()
+    .from(routingRules)
+    .where(and(eq(routingRules.userId, userId), eq(routingRules.aliasName, "default")))
+    .limit(1);
+  const row = rows[0];
+  return row?.description?.trim() || row?.fallbackChain?.[0]?.model_id || null;
+}
 
-  if (model.startsWith("auto/")) {
-    const def = DEFAULT_ALIASES.find((a) => a.name === model);
-    const chain = aliasChain(rule ?? def);
-    if (!chain.length) return null;
-    return {
-      kind: "alias" as const,
-      requested: model,
-      strategy: (rule?.strategy ?? def?.strategy ?? "priority") as Strategy,
-      enableCache: rule?.enableCache ?? false,
-      cacheTtl: rule?.cacheTtlSeconds ?? 3600,
-      cooldownSeconds: rule?.cooldownSeconds ?? 60,
-      chain,
-    };
-  }
+/**
+ * Resolve a request to concrete provider hops:
+ *  - missing model / "default" / any "auto/*" -> the user's configured default model
+ *  - bare model id -> every provider that offers that same model (selected/fetched)
+ *  - provider/model slug -> that provider only (still fails over across its keys)
+ */
+export async function resolveRoute(modelInput: string | null, userId: string) {
+  const raw = (modelInput ?? "").trim();
+  const wantsDefault = !raw || raw === "default" || raw === "auto" || raw.startsWith("auto/");
+  let modelId = "";
+  let restrictProvider: string | null = null;
 
-  // Accept any provider/model slug, including models discovered live from the provider.
-  const slash = model.indexOf("/");
-  if (slash > 0) {
-    const pid = model.slice(0, slash);
-    const mid = model.slice(slash + 1);
-    const provider = providerById(pid);
-    if (provider && mid) {
-      return {
-        kind: "direct" as const,
-        requested: model,
-        strategy: "priority" as Strategy,
-        enableCache: false,
-        cacheTtl: 3600,
-        cooldownSeconds: 60,
-        chain: [{ provider_id: provider.id, model_id: mid, timeout_ms: 45_000 }],
-      };
+  if (wantsDefault) {
+    const def = await getDefaultModel(userId);
+    if (!def) return null;
+    modelId = def;
+  } else {
+    const slash = raw.indexOf("/");
+    if (slash > 0) {
+      const pid = raw.slice(0, slash);
+      const rest = raw.slice(slash + 1);
+      if (rest && providerById(pid)) {
+        restrictProvider = pid;
+        modelId = rest;
+      } else {
+        modelId = raw;
+      }
+    } else {
+      modelId = raw;
     }
   }
 
-  return null;
+  const pool = await db.select().from(providerKeys).where(eq(providerKeys.userId, userId));
+  const active = pool.filter((k) => k.isActive && (!restrictProvider || k.providerId === restrictProvider));
+  const checked = await Promise.all(
+    active.map(async (key) => ({ key, supports: await keySupportsModel(userId, key, modelId) })),
+  );
+  const supporting = checked.filter((r) => r.supports).map((r) => r.key);
+
+  const groups = new Map<string, { provider_id: string; priority: number; created: number }>();
+  for (const k of supporting) {
+    const created = k.createdAt.getTime();
+    const g = groups.get(k.providerId);
+    if (!g) {
+      groups.set(k.providerId, { provider_id: k.providerId, priority: k.priority, created });
+    } else {
+      g.priority = Math.min(g.priority, k.priority);
+      g.created = Math.min(g.created, created);
+    }
+  }
+  const ordered = [...groups.values()].sort((a, b) => a.priority - b.priority || a.created - b.created);
+  if (!ordered.length) return null;
+
+  return {
+    requested: raw || modelId,
+    modelId,
+    restrictProvider,
+    strategy: "priority" as Strategy,
+    enableCache: false,
+    cacheTtl: 3600,
+    cooldownSeconds: 60,
+    chain: ordered.map((g) => ({ provider_id: g.provider_id, model_id: modelId, timeout_ms: 45_000 })),
+  };
 }
 
 /* --------------------------- pool selection -------------------------- */
@@ -390,10 +429,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
     return errorResponse(protocol, 400, "invalid_request_error", "Request body must be valid JSON.");
   }
 
-  const requestedModel = String(body.model ?? "");
-  if (!requestedModel) {
-    return errorResponse(protocol, 400, "invalid_request_error", "Missing required field: model.");
-  }
+  const requestedModel = String(body.model ?? "").trim() || "default";
 
   const route = await resolveRoute(requestedModel, session.userId);
   if (!route) {
@@ -401,7 +437,7 @@ export async function handleGateway(req: Request, { protocol }: GatewayOptions):
       protocol,
       404,
       "invalid_request_error",
-      `Unknown model "${requestedModel}". Use an auto/* alias or a provider/model slug from /v1/models.`,
+      `Model "${requestedModel}" is not available. Use "default" or an enabled model id / provider/model slug from /v1/models.`,
     );
   }
 
@@ -822,14 +858,4 @@ function buildStream(opts: {
   });
 }
 
-/* --------------------------- model listing --------------------------- */
 
-export function openAiModelList() {
-  return DEFAULT_ALIASES.map((a) => ({
-    id: a.name,
-    object: "model" as const,
-    created: 1735689600,
-    owned_by: "omnifree",
-    metadata: { alias: true, strategy: a.strategy, chain: a.chain.map((c) => `${c.provider_id}/${c.model_id}`) },
-  }));
-}

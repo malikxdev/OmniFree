@@ -109,7 +109,7 @@ export default function LandingPage() {
 {`curl https://<project>.supabase.co/functions/v1/gateway/v1/chat/completions \\
   -H "Authorization: Bearer sk-omni-..." \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"auto/fastest","messages":[{"role":"user","content":"hi"}],"stream":true}'`}
+  -d '{"model":"default","messages":[{"role":"user","content":"hi"}],"stream":true}'`}
             </code>
           </div>
         </div>
@@ -155,7 +155,7 @@ export default function LandingPage() {
             {[
               ["01", "Auth + rate limit", "sk-omni-… hashed against gateway_keys, RPM budget checked"],
               ["02", "Cache lookup", "exact/semantic hit returns <50ms with X-Omni-Cache: HIT"],
-              ["03", "Alias resolution", "auto/smartest → ordered fallback chain of provider/model hops"],
+              ["03", "Default / model resolution", "default model or model id -> provider hops that offer it"],
               ["04", "Pool selection", "cooldown keys filtered, strategy picks the healthiest key"],
               ["05", "Streaming proxy", "protocol translated, SSE piped with zero buffering"],
               ["06", "Failover + telemetry", "429/5xx cools the key, re-dispatches, logs the hop trace"],

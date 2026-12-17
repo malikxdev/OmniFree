@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { providerKeys } from "@/db/schema";
 import { decrypt } from "@/lib/vault";
-import { authenticate, openAiModelList } from "@/lib/gateway";
+import { authenticate } from "@/lib/gateway";
 import { fetchProviderModelsCached } from "@/lib/provider-api";
 import { providerById } from "@/lib/catalog";
 
@@ -20,7 +20,6 @@ export async function GET(req: Request) {
 
   const userId = auth.ok.userId;
   const keys = await db.select().from(providerKeys).where(eq(providerKeys.userId, userId));
-  const aliases = openAiModelList();
   const direct = new Map<string, Record<string, unknown>>();
 
   await Promise.all(
@@ -29,17 +28,22 @@ export async function GET(req: Request) {
       .map(async (k) => {
         const provider = providerById(k.providerId);
         if (!provider) return;
-        const apiKey = decrypt(k.encryptedApiKey);
-        if (!apiKey) return;
-        const res = await fetchProviderModelsCached(
-          `${userId}:${provider.id}:${k.id}`,
-          provider,
-          apiKey,
-          k.customBaseUrl,
-        );
-        if (!res.ok) return;
-        const allowed = k.enabledModels != null ? res.models.filter((id) => k.enabledModels!.includes(id)) : res.models;
-        for (const modelId of allowed) {
+        let models: string[];
+        if (k.enabledModels != null) {
+          models = k.enabledModels;
+        } else {
+          const apiKey = decrypt(k.encryptedApiKey);
+          if (!apiKey) return;
+          const res = await fetchProviderModelsCached(
+            `${userId}:${provider.id}:${k.id}`,
+            provider,
+            apiKey,
+            k.customBaseUrl,
+          );
+          if (!res.ok) return;
+          models = res.models;
+        }
+        for (const modelId of models) {
           const slug = `${provider.id}/${modelId}`;
           if (direct.has(slug)) continue;
           direct.set(slug, {
@@ -53,5 +57,5 @@ export async function GET(req: Request) {
       }),
   );
 
-  return Response.json({ object: "list", data: [...aliases, ...direct.values()] });
+  return Response.json({ object: "list", data: [...direct.values()] });
 }

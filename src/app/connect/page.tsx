@@ -75,10 +75,7 @@ export default function ConnectPage() {
         "apiKey": "${key}"
       },
       "models": {
-        "auto/smartest": { "name": "OmniFree · Smartest" },
-        "auto/fastest": { "name": "OmniFree · Fastest" },
-        "auto/coding": { "name": "OmniFree · Coding" },
-        "auto/vision": { "name": "OmniFree · Vision" }
+        "default": { "name": "OmniFree · Default" }
       }
     }
   }
@@ -100,7 +97,7 @@ claude   # Anthropic Messages API, streamed, failover included`,
       hint: "custom OpenAI-compatible base URL",
       lang: "text",
       code: `Base URL : ${openaiBase}
-Model ID : auto/coding          (or groq/llama-3.3-70b-versatile)
+Model ID : default           (or an enabled model id shown by /v1/models)
 API Key  : ${key}
 
 Cursor → Settings → Models → OpenAI Compatible → paste Base URL + Key`,
@@ -118,7 +115,7 @@ client = OpenAI(
 )
 
 stream = client.chat.completions.create(
-    model="auto/fastest",
+    model="default",
     messages=[{"role": "user", "content": "hello"}],
     stream=True,
 )
@@ -138,7 +135,7 @@ const client = new OpenAI({
 });
 
 const stream = await client.chat.completions.create({
-  model: "auto/coding",
+  model: "default",
   messages: [{ role: "user", "content": "hello" }],
   stream: true,
 });
@@ -155,7 +152,7 @@ for await (const chunk of stream) {
   -H "x-api-key: ${key}" \\
   -H "anthropic-version: 2023-06-01" \\
   -H "content-type: application/json" \\
-  -d '{"model":"auto/smartest","max_tokens":512,"messages":[{"role":"user","content":"hello"}],"stream":true}'`,
+  -d '{"model":"default","max_tokens":512,"messages":[{"role":"user","content":"hello"}],"stream":true}'`,
     },
   ];
 
