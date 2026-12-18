@@ -50,6 +50,34 @@ export const VIRTUAL_MODELS = [
     description: "Automatic routing favoring the highest-intelligence models",
   },
   {
+    id: "auto:cheap",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing favoring free/budget-friendly models",
+  },
+  {
+    id: "auto:tools",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing restricted to tool-calling models",
+  },
+  {
+    id: "auto:vision",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing restricted to vision-capable models",
+  },
+  {
+    id: "auto:unlimited",
+    object: "model",
+    created: 1735689600,
+    owned_by: "omnifree",
+    description: "Automatic routing restricted to free/unlimited models",
+  },
+  {
     id: "auto:reliable",
     object: "model",
     created: 1735689600,
@@ -102,7 +130,7 @@ export function resetKeyFailures(keyId: string): void {
 
 const NON_CHAT_RE =
   /(?:^|[-_/])(embed|embedding|embeddings|rerank|reranker|whisper|tts|asr|speech|transcribe|transcription|moderation|dall-e|dalle|stable-diffusion|sdxl|flux|clip|bge|e5)(?:$|[-_/:\d])/i;
-const FREE_RE = /(?:^|[-_/:])free(?:$|[-_/:\d])/i;
+const FREE_RE = /(?:^|[-_/:])(free|sale|unlimited|trial|promo|free-tier)(?:$|[-_/:\d])/i;
 const FAST_RE = /(?:flash|mini|lite|turbo|fast|instant|haiku|small|scout|nano|8b|7b|4b|3b|1b|air)/i;
 const REASONING_RE = /(?:think|reason|reasoning|r1|o1|o3|o4|qwq|deepseek-r1|deepseek-v4|glm-5|gemini-2\.5|claude.*(?:sonnet|opus)|gpt-5)/i;
 
@@ -128,7 +156,7 @@ export function classifyModel(modelId: string, detail?: ModelDetail): ModelTrait
   const free =
     detail?.isFree === true ||
     priceZero ||
-    (detail?.isFree == null && (!priceKnown || detail?.isFree === true) && (FREE_RE.test(id) || tags.includes("free")));
+    (detail?.isFree == null && (!priceKnown || detail?.isFree === true) && (FREE_RE.test(id) || tags.some((t) => FREE_RE.test(t))));
   const fast =
     FAST_RE.test(id) || tags.some((t) => /fast|flash|mini|lite|turbo/.test(t)) || /flash|mini|lite|turbo/.test(type);
   const reasoning =
@@ -136,6 +164,60 @@ export function classifyModel(modelId: string, detail?: ModelDetail): ModelTrait
   const tools = tags.some((t) => /tool|function/.test(t)) || undefined;
   const vision = inputTypes.some((t) => /image|vision/.test(t)) || undefined;
   return { chat, free, fast, reasoning, tools, vision };
+}
+
+/* -------------------------- requirement steering -------------------------- */
+
+const REQUIREMENT_RULES: Array<[RegExp, Partial<ModelTraits>]> = [
+  // Explicit opt-outs first so "non-free" / "no tools" are not read as requests.
+  [/(?:^|[-_/])no[-_]?free(?:$|[-_/:\d])/i, {}],
+  [/(?:^|[-_/])no[-_]?tools?(?:$|[-_/:\d])/i, {}],
+  [/(?:^|[-_/:])unlimited(?:$|[-_/:\d])/i, { free: true, chat: true }],
+  [/(?:^|[-_/:])(free|zero[-_]?cost|no[-_]?card)(?:$|[-_/:\d])/i, { free: true, chat: true }],
+  [/(?:^|[-_/:])(sale|promo|trial|discount|budget|cheap|cheapest)(?:$|[-_/:\d])/i, { free: true, chat: true }],
+  [/(?:^|[-_/:])(tool|tools|function|functions|calling)(?:$|[-_/:\d])/i, { tools: true, chat: true }],
+  [/(?:^|[-_/:])(vision|image|images|multimodal|screenshot)(?:$|[-_/:\d])/i, { vision: true, chat: true }],
+  [/(?:^|[-_/:])(fast|fastest|quick|speed|low[-_]?latency)(?:$|[-_/:\d])/i, { fast: true, chat: true }],
+  [/(?:^|[-_/:])(reason|reasoning|think|thinking|smart|smartest|deep)(?:$|[-_/:\d])/i, { reasoning: true, chat: true }],
+  [/(?:^|[-_/:])(chat|text)(?:$|[-_/:\d])/i, { chat: true }],
+];
+
+export interface Requirement {
+  free: boolean;
+  tools: boolean;
+  vision: boolean;
+  fast: boolean;
+  reasoning: boolean;
+}
+
+/**
+ * Read requirements off an `auto:<name>` string, so `auto:free-tools` or
+ * `auto:vision` filter the live roster instead of failing as an unknown alias.
+ * A leading `-` anywhere (`auto:free-fast`) simply unions the flags.
+ */
+export function parseRequirements(input: string): Requirement {
+  const req: Requirement = { free: false, tools: false, vision: false, fast: false, reasoning: false };
+  const text = input.toLowerCase();
+  for (const [re, flags] of REQUIREMENT_RULES) {
+    if (!re.test(text)) continue;
+    if (flags.free) req.free = true;
+    if (flags.tools) req.tools = true;
+    if (flags.vision) req.vision = true;
+    if (flags.fast) req.fast = true;
+    if (flags.reasoning) req.reasoning = true;
+  }
+  return req;
+}
+
+export function requirementMatches(traits: ModelTraits, req: Requirement): boolean {
+  if (req.free && !traits.free) return false;
+  if (req.vision && !traits.vision) return false;
+  if (req.reasoning && !traits.reasoning) return false;
+  return true;
+}
+
+export function hasAnyRequirement(req: Requirement): boolean {
+  return req.free || req.tools || req.vision || req.fast || req.reasoning;
 }
 
 /* ------------------------------ virtual ranking --------------------------- */

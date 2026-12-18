@@ -38,8 +38,11 @@ import {
   VIRTUAL_MODELS,
   VIRTUAL_MODEL_IDS,
   classifyModel as classifyModelTrait,
+  hasAnyRequirement,
   isVirtualModel,
   nextCooldownMs,
+  parseRequirements,
+  requirementMatches,
   resetKeyFailures,
 } from "./router/engine";
 import {
@@ -417,7 +420,6 @@ async function collectStrategyCandidates(
   keys: ProviderKey[],
   mode?: string,
 ): Promise<RoutingCandidate[]> {
-  const now = new Date();
   const active = keys.filter((k) => k.isActive);
   const map = new Map<string, RoutingCandidate & { latencySum: number; latencyN: number }>();
 
@@ -467,6 +469,13 @@ async function collectStrategyCandidates(
   );
 
   let list: RoutingCandidate[] = [...map.values()].map(({ latencySum: _s, latencyN: _n, ...c }) => c);
+  const req = mode ? parseRequirements(mode) : null;
+  if (req && hasAnyRequirement(req)) {
+    const matching = list.filter((c) => requirementMatches(classifyModelTrait(c.modelId, c.detail), req));
+    // Requirement filters narrow the roster; with no match we keep the full list
+    // so a request still gets answered instead of failing outright.
+    if (matching.length) list = matching;
+  }
   if (mode === "auto:free") {
     const free = list.filter((c) => {
       const trait = classifyModelTrait(c.modelId, c.detail);
@@ -657,6 +666,11 @@ export async function resolveRoute(
     }
     const profile = await getProfile(userId, suffix);
     if (profile) return buildProfileRoute(raw, profile, userId, sticky);
+    // `auto:<requirement>` steers the live roster: auto:free, auto:tools, auto:vision, auto:fast-legal…
+    const req = parseRequirements(suffix);
+    if (hasAnyRequirement(req)) {
+      return withSticky(await buildStrategyRoute(raw, userId, settings, body, `auto:${suffix}`, null, raw));
+    }
     return null;
   }
 
@@ -1595,7 +1609,13 @@ export async function handleGateway(
   if (!route) {
     const virtual = isVirtualModel(requestedModel);
     const autoSuffix = lowerModel.startsWith("auto:") ? lowerModel.slice(5) : "";
-    if (autoSuffix && !resolveAutoStrategy(autoSuffix) && !["free", "reasoning"].includes(autoSuffix) && !isVirtualModel(requestedModel)) {
+    if (
+      autoSuffix &&
+      !resolveAutoStrategy(autoSuffix) &&
+      !["free", "reasoning"].includes(autoSuffix) &&
+      !hasAnyRequirement(parseRequirements(autoSuffix)) &&
+      !isVirtualModel(requestedModel)
+    ) {
       return errorResponse(
         protocol,
         400,

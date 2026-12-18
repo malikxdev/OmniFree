@@ -1,4 +1,12 @@
 import type { ProviderDef } from "./providers/registry";
+import {
+  detectShape,
+  readUpstreamResponse,
+  shapedChatUrl,
+  shapedHeaders,
+  toOpenAiJson,
+  toUpstreamBody,
+} from "./upstream-shapes";
 
 /* Real provider I/O: model discovery + OpenAI-compatible chat calls. */
 
@@ -239,10 +247,11 @@ function itemModelId(item: unknown): string | null {
   if (typeof item === "string") return normalizeModelId(item);
   if (!item || typeof item !== "object") return null;
   const o = item as Record<string, unknown>;
-  const keys = ["id", "model", "model_id", "modelId", "model_name", "slug", "name", "value", "key"];
+  const keys = ["id", "name", "model", "model_id", "modelId", "model_name", "slug", "value", "key"];
   for (const key of keys) {
     const v = o[key];
     if (typeof v === "string") {
+      // Gemini lists native ids as "models/gemini-2.5-flash".
       const id = normalizeModelId(v);
       if (id) return id;
     }
@@ -324,6 +333,10 @@ export async function fetchProviderModels(
     };
   }
   const modelsUrl = endpoint(base, "models");
+  // Gemini's native surface (and keys pointed at it) lists via GET /v1beta/models.
+  const shape = detectShape(provider, customBaseUrl);
+  const listUrl =
+    shape === "gemini" ? `${base.replace(/\/+$/, "").replace(/\/models$/, "")}/models` : modelsUrl;
   const ids: string[] = [];
   const details: ModelDetail[] = [];
   const seen = new Set<string>();
@@ -336,7 +349,10 @@ export async function fetchProviderModels(
     while (nextUrl && pages < 6 && !visitedPages.has(nextUrl)) {
       visitedPages.add(nextUrl);
       const res = await fetch(nextUrl, {
-        headers: providerHeaders(provider, apiKey),
+        headers:
+          shape === "openai"
+            ? providerHeaders(provider, apiKey)
+            : { Accept: "application/json", ...shapedHeaders(shape, apiKey) },
         signal: AbortSignal.timeout(Math.min(provider.timeoutMs ?? 15_000, 20_000)),
         cache: "no-store",
       });
@@ -750,8 +766,27 @@ function buildChatBody(input: UpstreamCallInput, stream: boolean): Record<string
   return body;
 }
 
+/** True when this key's base URL speaks a native (non-OpenAI) API. */
+export function usesShapeAdapter(provider: ProviderDef, customBaseUrl?: string | null): boolean {
+  return detectShape(provider, customBaseUrl) !== "openai";
+}
+
 function chatRequest(input: UpstreamCallInput, stream: boolean, timeoutMs: number): Promise<Response> {
   const base = resolveBaseUrl(input.provider, input.customBaseUrl);
+  const shape = detectShape(input.provider, input.customBaseUrl);
+  if (shape !== "openai") {
+    return fetch(shapedChatUrl(base, shape, input.model), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        ...shapedHeaders(shape, input.apiKey),
+        ...(input.provider.extraHeaders ?? {}),
+      },
+      body: JSON.stringify(toUpstreamBody(input.payload as OpenAiShape, input.model, shape, stream)),
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+  }
   return fetch(endpoint(base, "chat/completions"), {
     method: "POST",
     headers: providerHeaders(input.provider, input.apiKey, { json: true }),
@@ -760,6 +795,8 @@ function chatRequest(input: UpstreamCallInput, stream: boolean, timeoutMs: numbe
     cache: "no-store",
   });
 }
+
+type OpenAiShape = Record<string, unknown>;
 
 function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
@@ -829,6 +866,22 @@ export async function callProviderChat(input: UpstreamCallInput): Promise<Upstre
     if (!json) {
       return { ok: false, status: 502, kind: "server", message: "Provider returned invalid JSON." };
     }
+    const shape = detectShape(input.provider, input.customBaseUrl);
+    if (shape !== "openai") {
+      const adapted = readUpstreamResponse(json, shape);
+      if (!adapted.ok) {
+        return { ok: false, status: adapted.status, kind: "server", message: adapted.message };
+      }
+      return {
+        ok: true,
+        content: adapted.content,
+        promptTokens: adapted.promptTokens,
+        completionTokens: adapted.completionTokens,
+        latencyMs: Date.now() - started,
+        finishReason: adapted.finishReason,
+        raw: json,
+      };
+    }
     const parsed = readChatJson(json);
     if (!parsed.ok) return parsed;
     return { ...parsed, latencyMs: Date.now() - started };
@@ -858,6 +911,7 @@ export async function callProviderChatStream(input: UpstreamCallInput): Promise<
   }
   const started = Date.now();
   try {
+    const shape = detectShape(input.provider, input.customBaseUrl);
     const res = await chatRequest(input, true, input.timeoutMs ?? input.provider.timeoutMs ?? 45_000);
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     if (!res.ok) {
@@ -865,6 +919,25 @@ export async function callProviderChatStream(input: UpstreamCallInput): Promise<
       const json = parseJsonObject(text);
       const detail = errorMessage(json) ?? text.slice(0, 300) ?? `HTTP ${res.status}`;
       return failStatus(res.status, detail || `HTTP ${res.status}`, retryAfterMs(res));
+    }
+    if (shape !== "openai") {
+      // Native APIs here are non-streaming; the gateway re-chunks the JSON reply.
+      const text = await res.text();
+      const json = parseJsonObject(text);
+      if (!json) {
+        return { ok: false, status: 502, kind: "server", message: "Provider returned invalid JSON." };
+      }
+      const adapted = readUpstreamResponse(json, shape);
+      if (!adapted.ok) {
+        return { ok: false, status: adapted.status, kind: "server", message: adapted.message };
+      }
+      return {
+        ok: true,
+        mode: "json",
+        json: toOpenAiJson(adapted, input.model),
+        status: res.status,
+        latencyMs: Date.now() - started,
+      };
     }
     if (contentType.includes("text/event-stream") && res.body) {
       return { ok: true, mode: "stream", stream: res.body, status: res.status, latencyMs: Date.now() - started };

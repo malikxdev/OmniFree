@@ -171,7 +171,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </Link>
           <div className="hidden items-baseline gap-2 sm:flex">
             <span className="font-mono text-[12px] font-bold tracking-[0.16em] text-ink">OMNIFREE</span>
-            <Silk className="text-ghost">GATEWAY · v2.0.2</Silk>
+            <Silk className="text-ghost">GATEWAY · v2.0.3</Silk>
           </div>
 
           <div className="flex items-center gap-3 overflow-hidden border-l border-hair pl-4">
